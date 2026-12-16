@@ -40,7 +40,10 @@ interface BackendTrainingDefaults {
   prefetch_depth?: number | "auto";
   gguf_int8_base?: string;
   lora_base_precision?: string;
+  full_finetuning_precision?: string;
   qat_scheme?: string | null;
+  qat_distill?: number | null;
+  offload_expert_lora_lower_rank?: boolean;
   offload_optimizer_state?: boolean;
   async_checkpoint?: boolean;
   vision_image_size?: number | string | null;
@@ -111,7 +114,6 @@ export interface ModelConfigResponse {
 // laya: a Laya checkpoint. clef: Cloudflare Clef. llm: a text or vision LLM trained with a Clef decision head.
 export type DecisionLayout = "laya" | "clef" | "llm";
 
-/** Clef and LLM decision runs have an LLM backbone, so they take QLoRA and the recipe's context; Laya is 16-bit at 1024 tokens. */
 export function decisionLayoutHasLlmBackbone(
   layout: DecisionLayout | null | undefined,
 ): boolean {

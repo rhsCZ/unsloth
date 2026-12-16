@@ -762,7 +762,7 @@ def test_compiling_never_enters_the_dispatcher(monkeypatch):
 def test_warm_compiles_the_bias_variant_too(monkeypatch, wino):
     seen = []
     monkeypatch.setattr(
-        wino, "conv3d", lambda x, w, s, bias = None, budget = None: seen.append(bias is not None)
+        wino, "conv3d", lambda x, w, s, bias = None, **_: seen.append(bias is not None)
     )
     monkeypatch.setattr(wino, "_index", lambda d: 0)
     wino.warm(torch.device("cpu"), torch.bfloat16)
@@ -1022,3 +1022,408 @@ def test_cuda_launches_on_the_operand_card(wino):
         y = wino.conv3d(x, wt, wino.weight_scale(wt, 4.0))
     ref = F.conv3d(x.double(), wt.double(), None, 1, (0, 1, 1))
     assert y.device == x.device and float((y.double() - ref).norm() / ref.norm()) < 6e-3
+
+
+# ---------------------------------------------------------------- returning process: warm without the idle wait
+
+
+def _stored_all(
+    wino,
+    monkeypatch,
+    tmp_path,
+    cached = True,
+):
+    """Every planned verdict stored (Winograd won) and, when ``cached``, an earlier process's warm-up record whose
+    Triton cache files are still on disk."""
+    vae, convs, plan = _fake_vae(wino, monkeypatch)
+    table = {k: {"winograd": True} for k in plan}
+    if cached:
+        files = []
+        for name in wino._KERNEL_NAMES:
+            f = tmp_path / f"{name}.json"
+            f.write_text("{}")
+            files.append(str(f))
+        table[wino._warm_key(torch.bfloat16)] = {"files": files, "triton": wino._triton_setup()}
+    store = _Store(table)
+    monkeypatch.setattr(wino, "_store", lambda: store)
+    return vae, convs, store
+
+
+def _no_idle_spell(monkeypatch, wino):
+    """Back-to-back traffic: an idle spell never comes."""
+    waits = []
+
+    def wait(job):
+        waits.append(job)
+        return False
+
+    monkeypatch.setattr(wino, "_wait_idle", wait)
+    return waits
+
+
+def _fake_warm(monkeypatch, wino):
+    warms = []
+
+    def warm(device, dtype):
+        warms.append((device, dtype))
+        wino._WARM.add((0, "bfloat16"))
+
+    monkeypatch.setattr(wino, "warm", warm)
+    return warms
+
+
+def test_returning_process_warms_at_load_and_the_first_decode_is_winograd(
+    monkeypatch, wino, tmp_path
+):
+    vae, convs, store = _stored_all(wino, monkeypatch, tmp_path)
+    out = wino.bind_at_load(vae, start = False)
+    assert out["queued"] and out["warm"] == "now: kernels cached"
+    waits = _no_idle_spell(monkeypatch, wino)
+    warms = _fake_warm(monkeypatch, wino)
+    wino.run_idle_job(wino._JOB[0])
+    assert waits == [] and len(warms) == 1 and wino.report()["fast_warms"] == 1
+    assert wino.report()["warm_ms"] is not None
+    calls = _fake_cuda(monkeypatch, wino)
+    convs[0][0].weight.requires_grad_(False)
+    assert wino.maybe_conv(convs[0][0], _X()) == "wino-out"
+    assert wino.COUNTS["fallback_cold"] == 0 and wino.COUNTS["routed"] == 1 and calls
+    assert store.puts == []  # nothing raced, the record was already there
+
+
+def test_fresh_process_keeps_the_idle_wait(monkeypatch, wino, tmp_path):
+    vae, convs, store = _stored_all(wino, monkeypatch, tmp_path, cached = False)
+    out = wino.bind_at_load(vae, start = False)
+    assert out["queued"] and "warm" not in out
+    waits = _no_idle_spell(monkeypatch, wino)
+    warms = _fake_warm(monkeypatch, wino)
+    wino.run_idle_job(wino._JOB[0])
+    assert len(waits) == 1 and warms == []
+    _fake_cuda(monkeypatch, wino)
+    conv = convs[0][0]
+    conv.weight.requires_grad_(False)
+    assert wino.maybe_conv(conv, _X()) is None and wino.COUNTS["fallback_cold"] == 1
+
+
+def test_a_cleared_triton_cache_or_a_missing_verdict_keeps_the_idle_wait(
+    monkeypatch, wino, tmp_path
+):
+    vae, convs, store = _stored_all(wino, monkeypatch, tmp_path)
+    (tmp_path / "_wino_pack.json").unlink()  # the Triton cache was cleared: a warm-up would compile
+    assert not wino.bind_at_load(vae, start = False).get("warm")
+    assert not wino._JOB[0].fast
+    wino.reset()
+    vae, convs, store = _stored_all(wino, monkeypatch, tmp_path)
+    store.table.pop(next(k for k in store.table if k.startswith("wan|")))  # a shape still to race
+    out = wino.bind_at_load(vae, start = False)
+    assert out["queued"] and not out.get("warm") and not wino._JOB[0].fast
+
+
+def test_a_warm_up_records_its_cache_files_for_the_next_process(monkeypatch, wino, tmp_path):
+    vae, convs, store = _stored_all(wino, monkeypatch, tmp_path, cached = False)
+    wino.bind_at_load(vae, start = False)
+    monkeypatch.setattr(wino, "_wait_idle", lambda job: True)
+    _fake_warm(monkeypatch, wino)
+    cached = tmp_path / "cache_hash" / "_wino_unpack.cubin"
+    cached.parent.mkdir()
+    cached.write_bytes(b"x")
+    compiled = types.SimpleNamespace(metadata_group = {"_wino_unpack.cubin": str(cached)})
+    fn = types.SimpleNamespace(device_caches = {0: ({"key": compiled}, {}, None, None, None)})
+    mod = types.SimpleNamespace(**{name: fn for name in wino._KERNEL_NAMES})
+    monkeypatch.setattr(wino, "kernels", lambda: mod)
+    wino.run_idle_job(wino._JOB[0])
+    assert store.table[wino._warm_key(torch.bfloat16)] == {
+        "files": [str(cached)],
+        "triton": wino._triton_setup(),
+    }
+    wino.reset()
+    monkeypatch.setattr(wino, "_store", lambda: store)
+    assert wino.bind_at_load(vae, start = False)["warm"] == "now: kernels cached"
+
+
+def test_no_record_when_a_kernel_never_ran_or_triton_has_no_file_cache(monkeypatch, wino):
+    fn = types.SimpleNamespace(device_caches = {0: ({}, {}, None, None, None)})
+    monkeypatch.setattr(
+        wino, "kernels", lambda: types.SimpleNamespace(**{n: fn for n in wino._KERNEL_NAMES})
+    )
+    assert wino._kernel_files() is None
+    monkeypatch.setattr(wino, "kernels", lambda: None)
+    assert wino._kernel_files() is None
+
+
+def test_a_capture_holds_the_cached_warm_off_then_it_waits_for_idle(monkeypatch, wino, tmp_path):
+    import contextlib
+
+    from core.inference import diffusion_cuda_graph as cg
+
+    vae, convs, store = _stored_all(wino, monkeypatch, tmp_path)
+    wino.bind_at_load(vae, start = False)
+    monkeypatch.setattr(wino, "_POLL_S", 0.0)
+    monkeypatch.setattr(wino, "_FAST_TRIES", 3)
+    holds = []
+
+    @contextlib.contextmanager
+    def capturing(index):
+        holds.append(index)
+        yield False
+
+    monkeypatch.setattr(cg, "hold_device_off_capture", capturing)
+    waits = _no_idle_spell(monkeypatch, wino)
+    warms = _fake_warm(monkeypatch, wino)
+    wino.run_idle_job(wino._JOB[0])
+    assert len(holds) == 3 and len(waits) == 1 and warms == []  # never warmed under a capture
+
+
+def test_an_oom_in_the_cached_warm_skips_without_disabling(monkeypatch, wino, tmp_path):
+    vae, convs, store = _stored_all(wino, monkeypatch, tmp_path)
+    wino.bind_at_load(vae, start = False)
+    _no_idle_spell(monkeypatch, wino)
+
+    def warm(device, dtype):
+        raise torch.OutOfMemoryError("CUDA out of memory")
+
+    monkeypatch.setattr(wino, "warm", warm)
+    wino.run_idle_job(wino._JOB[0])
+    assert wino._STATE["failed"] is None and wino.report()["skipped"] == 1 and not wino._WARM
+
+
+def test_a_cancelled_cached_warm_never_runs(monkeypatch, wino, tmp_path):
+    vae, convs, store = _stored_all(wino, monkeypatch, tmp_path)
+    wino.bind_at_load(vae, start = False)
+    job = wino._JOB[0]
+    wino.cancel_idle()
+    warms = _fake_warm(monkeypatch, wino)
+    wino.run_idle_job(job)
+    assert warms == [] and job.cancelled
+
+
+def test_an_oom_in_the_cached_warm_retries_at_idle(monkeypatch, wino, tmp_path):
+    vae, convs, store = _stored_all(wino, monkeypatch, tmp_path)
+    wino.bind_at_load(vae, start = False)
+    waits = []
+    monkeypatch.setattr(wino, "_wait_idle", lambda job: waits.append(job) or True)
+    calls = []
+
+    def warm(device, dtype):
+        calls.append(len(waits))
+        if len(calls) == 1:
+            raise torch.OutOfMemoryError("CUDA out of memory")
+        wino._WARM.add((0, "bfloat16"))
+
+    monkeypatch.setattr(wino, "warm", warm)
+    wino.run_idle_job(wino._JOB[0])
+    assert calls == [0, 1] and wino._WARM and wino.report()["skipped"] == 1
+
+
+@pytest.mark.parametrize(
+    "env", [{"TRITON_CACHE_DIR": "/elsewhere"}, {"TRITON_ALWAYS_COMPILE": "1"}]
+)
+def test_another_triton_cache_setup_keeps_the_idle_wait(monkeypatch, wino, tmp_path, env):
+    vae, convs, store = _stored_all(wino, monkeypatch, tmp_path)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    out = wino.bind_at_load(vae, start = False)
+    assert out["queued"] and not out.get("warm") and not wino._JOB[0].fast
+
+
+def test_an_already_warm_card_queues_no_cached_warm(monkeypatch, wino, tmp_path):
+    vae, convs, store = _stored_all(wino, monkeypatch, tmp_path)
+    monkeypatch.setenv("UNSLOTH_VAE_WINOGRAD_CUDA", "1")
+    wino._WARM.add((0, "bfloat16"))
+    assert not wino.bind_at_load(vae, start = False).get("warm")
+
+
+def test_warm_leaves_the_process_wide_accumulation_flag_alone(monkeypatch, wino):
+    seen = []
+    monkeypatch.setattr(
+        wino, "conv3d", lambda x, w, s, bias = None, **k: seen.append(k.get("fp32_accum", True))
+    )
+    monkeypatch.setattr(wino, "_index", lambda d: 0)
+    wino.warm(torch.device("cpu"), torch.bfloat16)
+    assert seen == [False, False]
+
+
+def test_recorded_files_are_this_cards_with_their_group_manifests(monkeypatch, wino, tmp_path):
+    def compiled(name):
+        return types.SimpleNamespace(metadata_group = {name: str(tmp_path / name)})
+
+    fn = types.SimpleNamespace(
+        device_caches = {
+            0: ({"a": compiled("k0.json")}, {}, None, None, None),
+            1: ({"b": compiled("k1.json")}, {}, None, None, None),
+        }
+    )
+    monkeypatch.setattr(
+        wino, "kernels", lambda: types.SimpleNamespace(**{n: fn for n in wino._KERNEL_NAMES})
+    )
+    assert wino._kernel_files(1) == [str(tmp_path / "__grp__k1.json"), str(tmp_path / "k1.json")]
+
+
+def test_the_cached_warm_prepares_triton_before_the_capture_hold(monkeypatch, wino, tmp_path):
+    import contextlib
+
+    from core.inference import diffusion_cuda_graph as cg
+
+    vae, convs, store = _stored_all(wino, monkeypatch, tmp_path)
+    wino.bind_at_load(vae, start = False)
+    order = []
+    monkeypatch.setattr(wino, "_prepare_triton", lambda: order.append("prepare"))
+
+    @contextlib.contextmanager
+    def hold(index):
+        order.append("hold")
+        yield True
+
+    monkeypatch.setattr(cg, "hold_device_off_capture", hold)
+    _no_idle_spell(monkeypatch, wino)
+    _fake_warm(monkeypatch, wino)
+    wino.run_idle_job(wino._JOB[0])
+    assert order[:2] == ["prepare", "hold"]
+
+
+# ---------------------------------------------------------------- seeded replay: one routing per load
+
+
+def _decode(wino, convs):
+    """One decode: every planned conv once, its route (Winograd output or cuDNN)."""
+    routes = []
+    for conv, _ in convs:
+        conv.weight.requires_grad_(False)
+        routes.append(wino.maybe_conv(conv, _X()))
+    return routes
+
+
+def test_a_race_landing_between_renders_binds_from_the_next_load(monkeypatch, wino):
+    """Fresh process: the first render decodes before the idle race; the race lands between renders. Every render of
+    this load keeps the first decode's cuDNN routing (same seed, same frames); the next load takes the verdict."""
+    vae, convs, plan = _fake_vae(wino, monkeypatch)
+    store = _Store()
+    monkeypatch.setattr(wino, "_store", lambda: store)
+    _fake_cuda(monkeypatch, wino)
+    wino.bind_at_load(vae, start = False)
+    assert _decode(wino, convs) == [None, None]
+    won = {"winograd": True, "ms": {}}
+    monkeypatch.setattr(wino, "race_one", lambda *a, **k: dict(won))
+    monkeypatch.setattr(wino, "_wait_idle", lambda job: True)
+    monkeypatch.setattr(wino, "warm", lambda d, t: wino._WARM.add((0, "bfloat16")))
+    wino.run_idle_job(wino._JOB[0])
+    assert all(getattr(c, wino._ATTR)[2] is not None for c, _ in convs)  # bound, and persisted
+    # a GPU host may also record the warm key (real Triton files on disk)
+    assert sorted(k for k in store.puts if not k.startswith("warm|")) == sorted(plan)
+    assert _decode(wino, convs) == [None, None]  # same load: the routing its first decode saw
+    wino.bind_at_load(vae, start = False)  # the next load reads the stored verdicts
+    assert _decode(wino, convs) == ["wino-out", "wino-out"]
+    assert _decode(wino, convs) == ["wino-out", "wino-out"]
+
+
+def test_a_warm_up_landing_after_the_first_decode_waits_for_the_next_load(
+    monkeypatch, wino, tmp_path
+):
+    vae, convs, store = _stored_all(wino, monkeypatch, tmp_path, cached = False)
+    _fake_cuda(monkeypatch, wino)
+    wino.bind_at_load(vae, start = False)
+    assert _decode(wino, convs) == [None, None]
+    wino._WARM.add((0, "bfloat16"))  # the idle warm-up lands between renders
+    assert _decode(wino, convs) == [None, None]
+    wino.bind_at_load(vae, start = False)
+    assert _decode(wino, convs) == ["wino-out", "wino-out"]
+
+
+def test_the_first_decode_waits_for_a_cached_warm_in_flight(monkeypatch, wino, tmp_path):
+    """Returning process: the cached warm-up started at load is still running at the first decode; the decode waits
+    for it, so it routes like every other returning process."""
+    import threading
+
+    vae, convs, store = _stored_all(wino, monkeypatch, tmp_path)
+    _fake_cuda(monkeypatch, wino)
+    out = wino.bind_at_load(vae, start = False)
+    assert out["warm"] == "now: kernels cached" and wino._JOB[0].fast
+    timer = threading.Timer(0.2, lambda: wino._WARM.add((0, "bfloat16")))
+    timer.start()
+    try:
+        assert _decode(wino, convs) == ["wino-out", "wino-out"]
+    finally:
+        timer.cancel()
+
+
+def test_a_conv_bound_without_a_load_keeps_live_routing(monkeypatch, wino):
+    _fake_cuda(monkeypatch, wino)
+    conv = _bound_conv(wino)
+    assert wino.maybe_conv(conv, _X()) is None
+    wino._WARM.add((0, "bfloat16"))
+    assert wino.maybe_conv(conv, _X()) == "wino-out"
+
+
+def test_idle_race_publishes_its_verdict_before_a_capture_can_enter(monkeypatch, wino):
+    """The real ``_apply`` reads the norms' device tensors (``act_bound``): a render that starts capturing as the
+    timed race ends must not see that read, nor the cache release, inside its open capture window."""
+    import threading
+
+    from core.inference import diffusion_cuda_graph as cg
+
+    entered, release = threading.Event(), threading.Event()
+    ops, threads = [], []
+
+    def capture():
+        try:
+            with cg._capturing(0):
+                entered.set()
+                release.wait(5.0)
+        except cg.CaptureRefused:
+            pass
+
+    def race(*a, **k):
+        t = threading.Thread(target = capture, daemon = True)
+        t.start()
+        threads.append(t)
+        return {"winograd": True, "ms": {}}
+
+    _idle_job_env(monkeypatch, wino, race)
+    wino._WARM.add((0, "bfloat16"))
+    real_bound = wino.act_bound
+    monkeypatch.setattr(
+        wino, "act_bound", lambda n: ops.append(("act_bound", cg._CAPTURE_DEPTH)) or real_bound(n)
+    )
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: ops.append(("empty", cg._CAPTURE_DEPTH)))
+
+    def put(c, k, v):
+        entered.wait(2.0)  # the store write is host-only: a capture may enter by now
+        return True
+
+    monkeypatch.setattr(
+        wino, "_store", lambda: types.SimpleNamespace(get = lambda c, k: None, put = put)
+    )
+    monkeypatch.setattr(wino, "_wait_idle", lambda job: True)
+    skey = wino._skey(torch.bfloat16, 8, 4, 16, 16, 8)
+    conv, norm = _conv_norm()
+    plan = {skey: [(8, 4, 16, 16, 8), [(conv, norm)], 256]}
+    job = wino._IdleJob(torch.device("cpu"), torch.bfloat16, "cuda:0", plan, {}, [skey], None)
+    try:
+        wino.run_idle_job(job)
+    finally:
+        release.set()
+        for t in threads:
+            t.join(5.0)
+    assert entered.is_set() and ("act_bound", 0) in ops
+    assert [o for o in ops if o[1]] == []  # no device read or release inside the capture window
+    assert (
+        getattr(conv, wino._ATTR)[3] is not None
+    )  # the verdict was bound with its activation bound
+
+
+def test_idle_cache_release_syncs_the_other_cards_and_skips_a_capture(monkeypatch, wino):
+    """The idle job's empty_cache goes through the peer-synced release, and never runs while a capture records."""
+    from core.inference import diffusion_cuda_graph as cg
+
+    events = []
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda i = None: 1 << 20)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda i = None: events.append(("sync", i)))
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append("empty"))
+    wino._empty_cache_outside_capture()
+    assert events == [("sync", 1), "empty"]
+    events.clear()
+    monkeypatch.setattr(cg, "_CAPTURE_DEPTH", 1)
+    wino._empty_cache_outside_capture()
+    assert events == []

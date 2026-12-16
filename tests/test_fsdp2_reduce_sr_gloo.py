@@ -20,6 +20,8 @@ if multiprocessing.parent_process() is not None or getattr(
 import pytest  # noqa: E402
 
 torch = pytest.importorskip("torch")
+from real_accelerator import has_real_cuda  # noqa: E402
+
 dist = pytest.importorskip("torch.distributed")
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -72,6 +74,45 @@ def test_stochastic_rounding_specials():
     assert o[0] == 0 and o[1] == 0 and o[2] == 65504
     assert o[3] == float("inf") and o[4] == float("-inf") and o[5] == float("inf")
     assert o[6].isnan() and o[7] == 2.5
+
+
+def test_sr_kernel_leaves_per_step_arguments_unspecialised():
+    # seed changes every step and scale / offset every row: specialising them recompiles mid run
+    kernel = _reduce_module()._get_sr_kernel()
+    if not kernel:
+        pytest.skip("triton unavailable")
+    fn = kernel[1]
+    names = [getattr(p, "name", p) for p in fn.params]
+    skipped = {names[i] if isinstance(i, int) else i for i in fn.do_not_specialize}
+    assert {"scale_ptr", "seed", "offset"} <= skipped
+
+
+def _kernel_variants(fn):
+    caches = getattr(fn, "device_caches", None)
+    if caches is not None:
+        return sum(len(c[0]) for c in caches.values())
+    return sum(len(c) for c in fn.cache.values())
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not has_real_cuda(), reason = "needs a CUDA GPU")
+def test_sr_kernel_compiles_once_across_steps():
+    m = _reduce_module()
+    kernel = m._get_sr_kernel()
+    if not kernel:
+        pytest.skip("triton unavailable")
+    fn = kernel[1]
+    g = torch.Generator().manual_seed(0)
+    src = torch.randn(4, 4096, device = "cuda")
+    dst = torch.empty(4, 4096, device = "cuda", dtype = torch.float16)
+    scales = torch.rand(4, device = "cuda") + 0.5
+    m._stochastic_round_(dst, src, g, scales)
+    before = _kernel_variants(fn)
+    for _ in range(64):  # 64 fresh seeds, four rows each
+        m._stochastic_round_(dst, src, g, scales)
+    assert m._sr_kernel is kernel
+    assert _kernel_variants(fn) == before
+    assert torch.allclose(dst.float(), src * scales[:, None], rtol = 2e-3, atol = 1e-6)
 
 
 def test_switch(monkeypatch):
@@ -189,6 +230,32 @@ def test_row_scales_keep_large_float16_sums_finite():
     assert torch.allclose(back, rows, rtol = 2e-3, atol = 0)
     m._stochastic_round_(out, rows, g)  # unscaled: the sums above 65504 overflow
     assert out[0, :2].isinf().all()
+
+
+def test_row_scales_reduce_without_a_float32_magnitude_copy():
+    m = _reduce_module()
+    g = torch.Generator().manual_seed(0)
+    full = torch.randn(4, 300, generator = g) * torch.logspace(-40, 30, 300)
+    full[1, 47], full[2, 111], full[3] = float("nan"), -float("inf"), 0.0
+    full[0, 43] = 1e-45
+    piece = full[:, 40:200]  # a column slice, as the transport loop takes it
+
+    def reference(rows):
+        amax = rows.abs().amax(dim = 1)
+        scale = torch.ldexp(
+            torch.ones_like(amax), (15 - torch.frexp(amax).exponent).clamp(-120, 120)
+        )
+        return torch.where(amax.isfinite() & (amax > 0), scale, torch.ones_like(amax))
+
+    want = reference(piece)
+    from torch.profiler import ProfilerActivity, profile
+
+    with profile(activities = [ProfilerActivity.CPU], record_shapes = True) as prof:
+        got = m._row_scales(piece)
+    assert torch.equal(got.view(torch.int32), want.view(torch.int32))
+    assert got[3] == 1 and got[1] == 1 and got[2] == 1
+    abs_shapes = [e.input_shapes for e in prof.events() if e.name == "aten::abs"]
+    assert all(list(piece.shape) not in shapes for shapes in abs_shapes), abs_shapes
 
 
 def _overflow_worker(rank, world, rendezvous, out):

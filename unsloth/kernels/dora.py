@@ -146,9 +146,21 @@ if triton is not None:
         dest = OUT + (tl.program_id(2) * M + m[:, None]) * N + n[None, :]
         tl.store(dest, acc, (m[:, None] < M) & (n[None, :] < N))
 
-    @triton.jit
+    # M (token rows) only masks rows; the vectorized axis is N, so no M variant (== 1, % 16) is worth a compile.
+    @triton.jit(do_not_specialize = ["M"])
     def _dora_scale_backward_kernel(
-        DY, Z, C, DZ, PART, M, N, SDY, SZ, SDZ, BM: tl.constexpr, BN: tl.constexpr
+        DY,
+        Z,
+        C,
+        DZ,
+        PART,
+        M,
+        N,
+        SDY,
+        SZ,
+        SDZ,
+        BM: tl.constexpr,  # rows per program
+        BN: tl.constexpr,  # columns per program
     ):
         # dZ = dY * c and this row block's sum of dY * Z per column (float32), one read of dY and Z.
         m = (tl.program_id(0) * BM + tl.arange(0, BM)).to(tl.int64)
@@ -162,8 +174,18 @@ if triton is not None:
         )
         tl.store(PART + tl.program_id(0) * N + n, tl.sum(dy * z, axis = 0), n < N)
 
-    @triton.jit
-    def _dora_scale_forward_kernel(Z, C, Y, M, N, SZ, SY, BM: tl.constexpr, BN: tl.constexpr):
+    @triton.jit(do_not_specialize = ["M"])
+    def _dora_scale_forward_kernel(
+        Z,
+        C,
+        Y,
+        M,
+        N,
+        SZ,
+        SY,
+        BM: tl.constexpr,  # rows per program
+        BN: tl.constexpr,  # columns per program
+    ):
         # Y = Z * c with the product in float32, rounded once.
         m = (tl.program_id(0) * BM + tl.arange(0, BM)).to(tl.int64)
         n = tl.program_id(1) * BN + tl.arange(0, BN)
@@ -172,8 +194,18 @@ if triton is not None:
         c = tl.load(C + n, n < N, 0)
         tl.store(Y + m[:, None] * SY + n[None, :], (z * c[None, :]).to(Y.dtype.element_ty), mask)
 
-    @triton.jit
-    def _dora_glu_forward_kernel(EZ, GZ, CG, CU, H, M, N, BM: tl.constexpr, BN: tl.constexpr):
+    @triton.jit(do_not_specialize = ["M"])
+    def _dora_glu_forward_kernel(
+        EZ,
+        GZ,
+        CG,
+        CU,
+        H,
+        M,
+        N,
+        BM: tl.constexpr,  # rows per program
+        BN: tl.constexpr,  # columns per program
+    ):
         # h = silu(ez * cg) * (gz * cu), all in float32, rounded once into H.
         m = (tl.program_id(0) * BM + tl.arange(0, BM)).to(tl.int64)
         n = tl.program_id(1) * BN + tl.arange(0, BN)
@@ -183,9 +215,22 @@ if triton is not None:
         g = tl.load(GZ + idx, mask, 0).to(tl.float32) * tl.load(CU + n, n < N, 0)[None, :]
         tl.store(H + idx, (e * tl.sigmoid(e) * g).to(H.dtype.element_ty), mask)
 
-    @triton.jit
+    @triton.jit(do_not_specialize = ["M"])
     def _dora_glu_backward_kernel(
-        DH, EZ, GZ, CG, CU, H, DEZ, DGZ, PART_G, PART_U, M, N, BM: tl.constexpr, BN: tl.constexpr
+        DH,
+        EZ,
+        GZ,
+        CG,
+        CU,
+        H,
+        DEZ,
+        DGZ,
+        PART_G,
+        PART_U,
+        M,
+        N,
+        BM: tl.constexpr,  # rows per program
+        BN: tl.constexpr,  # columns per program
     ):
         # From dh: h (for the down LoRA grads), dz of gate / up (scaled by c) and the per-column sums of
         # d(e) * ez and d(g) * gz that give the magnitude gradients. Outputs may alias DH / EZ / GZ.
@@ -308,7 +353,14 @@ if _assume_constant is not None:
 
 
 @torch.no_grad()
-def factored_dora_weight_norm(weight, lora_A_weight, lora_B_weight, scaling, dtype):
+def factored_dora_weight_norm(
+    weight,
+    lora_A_weight,
+    lora_B_weight,
+    scaling,
+    dtype,
+    base_norm = None,
+):
     """Row norm of weight + scaling * lora_B_weight @ lora_A_weight, without forming the product.
 
     weight: (d_out, d_in), float16 / bfloat16. lora_A_weight: (r, d_in). lora_B_weight: (d_out, r).
@@ -321,7 +373,10 @@ def factored_dora_weight_norm(weight, lora_A_weight, lora_B_weight, scaling, dty
         A = lora_A_weight.to(acc)
         B = lora_B_weight.to(acc)
         WA = _cross_term_fp32(weight, lora_A_weight).to(acc)
-        base = torch.linalg.vector_norm(weight, ord = 2, dim = 1, dtype = torch.float32).to(acc).square_()
+        if base_norm is None:
+            base_norm = torch.linalg.vector_norm(weight, ord = 2, dim = 1, dtype = torch.float32)
+        # Out of place: base_norm may be a cached tensor.
+        base = base_norm.to(acc).square()
         cross = (WA.t() * B).sum(1).mul_(2.0 * scaling)
         quad = ((B @ (A @ A.t())) * B).sum(1).mul_(scaling * scaling)
         norm_sq = base + cross + quad
@@ -341,20 +396,29 @@ _NORM_CACHE = os.environ.get("UNSLOTH_DORA_NORM_CACHE", "1") != "0"
 if _NORM_CACHE:
     try:
         from torch.optim.optimizer import register_optimizer_step_post_hook
+        _count_optimizer_step._unsloth_step_observer = True
         register_optimizer_step_post_hook(_count_optimizer_step)
     except Exception:
         _NORM_CACHE = False
 
 _PEEK_BEFORE_DEQUANT = os.environ.get("UNSLOTH_DORA_PEEK_NORM_CACHE", "1") != "0"
+_BASE_NORM_CACHE = os.environ.get("UNSLOTH_DORA_BASE_NORM_CACHE", "1") != "0"
 
 _NORM_ENTRIES = {}
+_BASE_NORM_ENTRIES = {}
 _NORM_EPOCH = 0
+
+
+def _bump_norm_epoch():
+    global _NORM_EPOCH
+    _NORM_EPOCH += 1
 
 
 def invalidate_dora_norm_cache():
     """Invalidate all cached DoRA weight norms after a write that skips the version counter (.data, other streams)."""
-    global _NORM_EPOCH
-    _NORM_EPOCH += 1
+    # Every loaded copy of this file (the CPU backend loads its own) keeps its own cache.
+    for bump in list(_NORM_EPOCH_BUMPS):
+        bump()
 
 
 # A scale-only reload leaves weight._version unchanged, so the scales must be part of the cache key.
@@ -480,6 +544,53 @@ def _peek_cached_norm(
     return entry[5]
 
 
+def _cached_base_norm(weight, base_weight, scales):
+    # Row norm of a frozen base, kept across optimizer steps; a trainable base can change without a version bump.
+    if base_weight.requires_grad:
+        _BASE_NORM_ENTRIES.pop(id(base_weight), None)
+        return None
+    if (
+        not _BASE_NORM_CACHE
+        or base_weight.is_inference()
+        or any(t.is_inference() for t in scales)
+        or _uncacheable(weight.device)
+    ):
+        return None
+    try:
+        key = (
+            _NORM_EPOCH,
+            _version_key(base_weight),
+            tuple(_version_key(t) for t in scales),
+            tuple(weight.shape),
+            weight.dtype,
+            weight.device,
+            getattr(getattr(base_weight, "quant_state", None), "dtype", None),
+        )
+    except RuntimeError:
+        return None
+    bw_id = id(base_weight)
+    entry = _BASE_NORM_ENTRIES.get(bw_id)
+    if (
+        entry is not None
+        and entry[0] == key
+        and entry[1]() is base_weight
+        and len(entry[2]) == len(scales)
+        and all(ref() is t for ref, t in zip(entry[2], scales))
+        and (torch.is_inference_mode_enabled() or not entry[3].is_inference())
+    ):
+        return entry[3]
+    base_norm = torch.linalg.vector_norm(weight, ord = 2, dim = 1, dtype = torch.float32)
+    if entry is None or entry[1]() is not base_weight:
+        weakref.finalize(base_weight, _BASE_NORM_ENTRIES.pop, bw_id, None)
+    _BASE_NORM_ENTRIES[bw_id] = (
+        key,
+        weakref.ref(base_weight),
+        tuple(weakref.ref(t) for t in scales),
+        base_norm,
+    )
+    return base_norm
+
+
 def _cached_norm(weight, lora_A_weight, lora_B_weight, base_weight, scales, scaling, dtype):
     # Entries are replaced, never written in place, so a saved graph stays valid.
     key = _norm_cache_key(
@@ -503,7 +614,10 @@ def _cached_norm(weight, lora_A_weight, lora_B_weight, base_weight, scales, scal
         STATS["norm_cached"] += 1
         return hit[5]
     STATS["norm"] += 1
-    norm = factored_dora_weight_norm(weight, lora_A_weight, lora_B_weight, scaling, dtype)
+    base_norm = _cached_base_norm(weight, base_weight, scales)
+    norm = factored_dora_weight_norm(
+        weight, lora_A_weight, lora_B_weight, scaling, dtype, base_norm = base_norm
+    )
     if entry is None or entry[1]() is not lora_A_weight:
         weakref.finalize(lora_A_weight, _NORM_ENTRIES.pop, a_id, None)
     _NORM_ENTRIES[a_id] = (
@@ -519,7 +633,11 @@ def _cached_norm(weight, lora_A_weight, lora_B_weight, base_weight, scales, scal
 
 # The custom op runs _cached_norm of the most recently loaded copy of this file (tests reload it).
 _OPS = torch.ops.unsloth.__dict__ if hasattr(torch, "ops") else {}
-_OPS["_dora_norm_impl"] = _cached_norm
+_NORM_EPOCH_BUMPS = _OPS.setdefault("_dora_norm_epoch_bumps", weakref.WeakSet())
+_NORM_EPOCH_BUMPS.add(_bump_norm_epoch)
+if _NORM_CACHE or "_dora_norm_impl" not in _OPS:
+    # A cache-off copy has no optimizer step hook: never rebind a caching copy's impl to it.
+    _OPS["_dora_norm_impl"] = _cached_norm
 _HAS_NORM_OP = bool(_OPS.get("_dora_norm_ready", False))
 # A CUDA graph replay would skip the Python check and keep returning the norm of the captured step, so the op is
 # tagged cudagraph_unsafe (cudagraph trees partition around it or run that graph without one). Older torch has no
@@ -808,6 +926,7 @@ def dora_scale_backward(
                     out.stride(0),
                     bm,
                     bn,
+                    enable_fp_fusion = True,
                 )
             return out, part.sum(0)
         except torch.OutOfMemoryError:
@@ -848,7 +967,16 @@ def dora_scale_forward(
         try:
             with torch.cuda.device(Z.device):
                 _dora_scale_forward_kernel[(triton.cdiv(M, bm), triton.cdiv(N, bn))](
-                    Z2, c.contiguous(), Y, M, N, Z2.stride(0), Y.stride(0), bm, bn
+                    Z2,
+                    c.contiguous(),
+                    Y,
+                    M,
+                    N,
+                    Z2.stride(0),
+                    Y.stride(0),
+                    bm,
+                    bn,
+                    enable_fp_fusion = True,
                 )
             return Y.view(shape)
         except torch.OutOfMemoryError:
@@ -879,7 +1007,7 @@ def dora_glu_forward(ez, gz, cg, cu):
         try:
             with torch.cuda.device(ez.device):
                 _dora_glu_forward_kernel[(triton.cdiv(M, bm), triton.cdiv(N, bn))](
-                    ez, gz, cg.contiguous(), cu.contiguous(), h, M, N, bm, bn
+                    ez, gz, cg.contiguous(), cu.contiguous(), h, M, N, bm, bn, enable_fp_fusion = True
                 )
             return h
         except torch.OutOfMemoryError:
@@ -928,6 +1056,7 @@ def dora_glu_backward(
                     N,
                     bm,
                     bn,
+                    enable_fp_fusion = True,
                 )
             return h, dgz, dez, part_g.sum(0), part_u.sum(0)
         except torch.OutOfMemoryError:

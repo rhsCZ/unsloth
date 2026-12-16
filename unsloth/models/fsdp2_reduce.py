@@ -144,10 +144,14 @@ def _get_sr_kernel():
             _sr_kernel = False
             return False
 
-        @triton.jit
+        # A fresh random seed every step, and per-row scale / offset: unspecialised, so no step recompiles.
+        @triton.jit(do_not_specialize = ["scale_ptr", "seed", "offset"])
         def _kernel(
             src, dst, scale_ptr, n, seed, offset,
-            BLOCK: tl.constexpr, MANT: tl.constexpr, MIN_EXP: tl.constexpr, HAS_SCALE: tl.constexpr,
+            BLOCK: tl.constexpr,  # elements per program
+            MANT: tl.constexpr,  # mantissa bits kept by the target dtype
+            MIN_EXP: tl.constexpr,  # target dtype's smallest ulp exponent (subnormal floor)
+            HAS_SCALE: tl.constexpr,  # multiply by *scale_ptr before rounding
         ):  # fmt: skip
             offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
             mask = offs < n
@@ -214,7 +218,8 @@ def _row_scales(rows):
     """Power-of-two scale per row bringing its largest |value| under 2^15 (exact): a float32 sum of float16
     gradients over micro-batches can exceed 65504, which a plain cast would send as inf."""
     with _on_device(rows):
-        amax = rows.abs().amax(dim = 1)
+        # inf-norm, not abs().amax: same values (NaN, inf included) with no float32 copy of the piece.
+        amax = torch.linalg.vector_norm(rows, ord = math.inf, dim = 1)
         exponent = torch.frexp(amax).exponent
         scale = torch.ldexp(torch.ones_like(amax), (15 - exponent).clamp(-120, 120))
         return torch.where(amax.isfinite() & (amax > 0), scale, torch.ones_like(amax))

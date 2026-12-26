@@ -171,6 +171,7 @@ from .diffusion_conditioning import (
     check_conditioned_fields,
     check_output_size,
     conditioning_capabilities,
+    cpu_start_size,
     EDIT_EXTRA_IMAGE_AREA,
     decode_condition_images,
     edit_takes_extra_images,
@@ -7754,7 +7755,14 @@ class DiffusionBackend:
             auto
             and _has_active_lora(kwargs.get("loras"))
             and (
-                gguf_int8.takes(fam, target, kwargs.get("gguf_filename"), kwargs.get("base_repo"))
+                gguf_int8.takes(
+                    fam,
+                    target,
+                    kwargs.get("gguf_filename"),
+                    kwargs.get("base_repo"),
+                    kwargs.get("repo_id"),
+                    kwargs.get("_checkpoint_base"),
+                )
                 or not _dense_transformer_cached(
                     kwargs.get("base_repo"),
                     companion_files = companion_files,
@@ -13242,7 +13250,7 @@ class DiffusionBackend:
                     and _has_active_lora(loras)
                     and normalize_transformer_quant(transformer_quant) is not None
                     and (
-                        gguf_int8.takes(fam, target, gguf_filename, base)
+                        gguf_int8.takes(fam, target, gguf_filename, base, repo_id, checkpoint_base)
                         # Nothing to bake into: this device builds no INT8 model, or its 16-bit weights are not on disk.
                         or not dense_transformer_supported(target)
                         or not _transformer_prefetched
@@ -16558,7 +16566,9 @@ class DiffusionBackend:
                     if (
                         kind == "gguf"
                         and transformer_quant_auto
-                        and gguf_int8.takes(fam, target, gguf_filename, base)
+                        and gguf_int8.takes(
+                            fam, target, gguf_filename, base, repo_id, checkpoint_base
+                        )
                     ):
                         gguf_int8.allow(pipe)
                     if gguf_int8.multiply_in_int8(pipe, fam, target, speed_applied, logger):
@@ -22330,15 +22340,14 @@ class DiffusionBackend:
                                 if guard_capture_gen is not None:
                                     guard_release_mib = solo_release_mib
                     verdict = None
+                    asked_again = False
                     if (
                         fam.name == q21_host_prefix.FAMILY
                         and guard_reference_pixels > 0
                         and not (guard_batch > 1 and oom_split_blocked())
                     ):
                         # no room for the pictures' stored keys and values: keep those in system memory
-                        verdict, restore_host_prefix = q21_host_prefix.admit(
-                            state.pipe,
-                            guard_kwargs,
+                        q21_edit = dict(
                             reference_pixels = guard_reference_pixels,
                             cfg = guard_cfg,
                             itemsize = 4 if "32" in str(state.dtype) else 2,
@@ -22348,15 +22357,48 @@ class DiffusionBackend:
                             resolution = ref_resolution,
                             logger = logger,
                         )
+                        q21_answer = None
+
+                        def _admit_q21(cur: Optional[dict] = None) -> tuple[dict, Any, Any]:
+                            """``(guard kwargs, verdict or the refusal's text, undo)``; the same answer while the card's
+                            free memory is the same"""
+                            nonlocal q21_answer
+                            cur = cur or _guard_kwargs()
+                            if (
+                                q21_answer is None
+                                or q21_answer[0]["device_memory"] != cur["device_memory"]
+                            ):
+                                try:
+                                    q21_answer = (
+                                        cur,
+                                        *q21_host_prefix.admit(state.pipe, cur, **q21_edit),
+                                    )
+                                except ImageActivationShortfallError as exc:
+                                    # not the exception: its traceback would keep this request in memory
+                                    q21_answer = (cur, str(exc), None)
+                            return q21_answer
+
+                        # the room above and the released groups emptied PyTorch's cache just now
+                        asked_again = True
+                        guard_kwargs, verdict, restore_host_prefix = rocm_card_room.ask_again(
+                            guard_target.torch_device,
+                            _admit_q21(guard_kwargs),
+                            _admit_q21,
+                            lambda ans: isinstance(ans[1], str)
+                            or (ans[1] is None and _guard_refuses(ans[0])),
+                        )
+                        if isinstance(verdict, str):
+                            raise ImageActivationShortfallError(verdict)
                     if verdict is None:
                         try:
-                            # the room above and the released groups emptied PyTorch's cache just now
-                            guard_kwargs = rocm_card_room.ask_again(
-                                guard_target.torch_device,
-                                guard_kwargs,
-                                _guard_kwargs,
-                                _guard_refuses,
-                            )
+                            if not asked_again:
+                                # emptied just now, as above
+                                guard_kwargs = rocm_card_room.ask_again(
+                                    guard_target.torch_device,
+                                    guard_kwargs,
+                                    _guard_kwargs,
+                                    _guard_refuses,
+                                )
                             verdict = raise_on_image_activation_shortfall(**guard_kwargs)
                         except ImageActivationShortfallError:
                             if pictures_refusal is None:
@@ -24523,6 +24565,7 @@ class DiffusionBackend:
             "family": state.family.name,
             "base_repo": state.base_repo,
             "device": state.device,
+            "default_size": cpu_start_size(state.family.name, state.device),
             "dtype": state.dtype,
             "model_kind": state.kind,
             "gguf_filename": state.gguf_filename,

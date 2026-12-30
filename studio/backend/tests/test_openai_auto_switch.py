@@ -7661,7 +7661,9 @@ def test_chat_count_reports_memory_skills_and_only_rendered_mcp_tools(tmp_path, 
     model.count_chat_tokens = lambda msgs, _sys, tools, **kw: (
         sum(len(m["content"].split()) for m in msgs) + 40 * len(tools or []) + 3
     )
-    monkeypatch.setattr(chat_memory, "context", lambda *_: {"text": "one stored fact"})
+    monkeypatch.setattr(
+        chat_memory, "context", lambda *_, persist = False: {"text": "one stored fact"}
+    )
     monkeypatch.setattr(inference_route, "_skill_tool_tip", lambda **_: "sample skill catalog")
     monkeypatch.setattr(inference_route, "_select_request_tools", _select_only("read_skill"))
     _enabled_mcp_server(
@@ -13830,8 +13832,8 @@ def test_speech_switch_admission(monkeypatch, audio_type, context, text, instruc
     "workflow, speech_type, workflows, admitted, message",
     [
         ("separate", None, ["separate"], True, None),
-        ("separate", None, [], False, "Separate (separate). Unsloth Studio has no Audio page"),
-        ("clone", "audiocpp_tts", ["speak"], False, "Clone (clone). It runs on Text to Speech"),
+        ("separate", None, [], False, "Split song (separate). Unsloth Studio has no Audio page"),
+        ("clone", "audiocpp_tts", ["speak"], False, "Copied voice (clone). It runs on Speech"),
         ("clone", "audiocpp_tts", ["speak", "clone"], True, None),
     ],
 )
@@ -13868,8 +13870,10 @@ def test_audio_workflow_switch_admission(
 def test_target_audio_workflows_reads_audio_cpp_targets_from_the_cache(monkeypatch):
     from core.inference import audio_cpp_models
 
-    sep = SimpleNamespace(workflows = {"separate": None})
-    monkeypatch.setattr(audio_cpp_models, "resolve", lambda target, network: sep)
+    sep = SimpleNamespace(workflows = {"separate": None}, family = "htdemucs")
+    monkeypatch.setattr(
+        audio_cpp_models, "resolve", lambda target, network: sep if "HTDemucs" in target else None
+    )
     workflows = inference_route._target_audio_workflows
     assert workflows("audio-cpp/audio.cpp-gguf/HTDemucs-6stems-GGUF", None) == ["separate"]
     assert workflows("/local/csm", "csm") == ["speak"]

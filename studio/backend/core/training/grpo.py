@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import math
 from fractions import Fraction
+from functools import lru_cache
 from typing import Any, Callable, Iterable, Optional
 
 try:  # `regex` matchers take a timeout; plain `re` is the fallback.
@@ -40,17 +41,117 @@ class EmptyPromptError(GRPOConfigError):
     """One row without a prompt: it is left out, not a reason to refuse the dataset."""
 
 
+def _reply_text(message: dict) -> str:
+    """TRL may split off the reasoning; a reply cut inside it has no content."""
+    content = message.get("content")
+    text = _content_text(content)
+    for key in ("reasoning_content", "thinking", "reasoning"):
+        reasoning = message.get(key)
+        if isinstance(reasoning, str) and reasoning.strip() and "</think>" not in text:
+            return f"<think>{reasoning}" + (f"</think>{text}" if content else "")
+    return text
+
+
 def _completion_text(completion: Any) -> str:
     """TRL passes a message list for conversational prompts, else a string."""
     if isinstance(completion, str):
         return completion
     if isinstance(completion, dict):
-        return _content_text(completion.get("content"))
+        return _reply_text(completion)
     if isinstance(completion, (list, tuple)):
-        return "".join(
-            _content_text(m.get("content")) if isinstance(m, dict) else str(m) for m in completion
-        )
+        return "".join(_reply_text(m) if isinstance(m, dict) else str(m) for m in completion)
     return "" if completion is None else str(completion)
+
+
+_THINK_TAGS = {
+    "<|channel>thought\n": "<think>",
+    "<|channel>": "<think>",
+    "<channel|>": "</think>",
+    "[THINK]": "<think>",
+    "[/THINK]": "</think>",
+    "<|content_thinking|>": "<think>",
+    "<|content_text|>": "</think>",
+}
+_HEADER_TOKENS = ("<|start|>", "<|channel|>", "<|message|>")
+_REASONING_TOKENS = {*_THINK_TAGS, "<think>", "</think>", *_HEADER_TOKENS}
+# GPT-OSS answers in the channel "final", Muse Glimmer with "to=user".
+_HEADER = _re.compile(
+    r"(?:^|<\|start\|>|(?=<\|channel\|>))([^<]*(?:<\|channel\|>[^<]*)?)(<\|message\|>|$)"
+)
+_ANSWER_HEADER = _re.compile(r"[^<]*<\|channel\|>\s*final\b[^<]*|\w*\s*(?:to=user\s*)?")
+
+
+def _with_think_tags(text: str, opened: bool = False) -> str:
+    if any(token in text for token in _HEADER_TOKENS):
+        parts = ["", "<|message|>", *_HEADER.split(text)]
+        messages = [
+            (_ANSWER_HEADER.fullmatch(header) is not None, body)
+            for header, sent, body in zip(parts[::3], parts[1::3], parts[2::3])
+            if sent and body.strip()
+        ]
+        thoughts = "\n".join(body for answers, body in messages if not answers)
+        final = [body for answers, body in messages if answers]
+        text = f"<think>{thoughts}" + (f"</think>{final[-1]}" if final else "")
+    for mark, tag in _THINK_TAGS.items():
+        text = text.replace(mark, tag)
+    if opened:  # an empty reasoning still shows that the one from the prompt has ended
+        return text
+    if text.startswith("</think>"):
+        text = text[len("</think>") :]
+    return _re.sub(r"<think>\s*</think>\s*", "", text)
+
+
+def _reasoning_reader(tokenizer: Any, opened: bool = False) -> Optional[Callable]:
+    """TRL decodes without special tokens, which glues the reasoning of some models to their answer."""
+    tok = getattr(tokenizer, "tokenizer", tokenizer)
+    added = getattr(tok, "added_tokens_decoder", None) or {}
+    special = {i: str(token) for i, token in added.items() if getattr(token, "special", False)}
+    if not opened and _REASONING_TOKENS.isdisjoint(special.values()):
+        return None
+    hidden = {i for i, token in special.items() if token not in _REASONING_TOKENS}
+    hidden |= {i for i in getattr(tok, "all_special_ids", ()) if i not in special}
+
+    last = [None, None]
+
+    def read(completion_ids) -> list[str]:
+        if last[0] is not completion_ids:  # every reward gets the same list: decode it once
+            kept = [[i for i in ids if i not in hidden] for ids in completion_ids]
+            texts = tok.batch_decode(kept, skip_special_tokens = False)
+            last[:] = completion_ids, [_with_think_tags(text, opened) for text in texts]
+        return last[1]
+
+    return read
+
+
+def _prompt_opens_reasoning(tokenizer: Any) -> bool:
+    try:
+        prompt = tokenizer.apply_chat_template(
+            [{"role": "user", "content": "x"}], tokenize = False, add_generation_prompt = True
+        )
+        return _with_think_tags(prompt).rstrip().endswith("<think>")
+    except Exception:
+        return False
+
+
+def _on_readable_replies(func: Callable, read: Callable, opened: bool) -> Callable:
+    def reward(
+        prompts = None,
+        completions = None,
+        completion_ids = None,
+        **kwargs,
+    ) -> list[float]:
+        replies = list(completions or [])
+        if completion_ids is not None and len(completion_ids) == len(replies):
+            replies = [
+                reply if isinstance(reply, (list, tuple)) and len(reply) > 1 else text
+                for reply, text in zip(replies, read(completion_ids))
+            ]
+        if opened:
+            texts = [_completion_text(reply) for reply in replies]
+            replies = [t if "think>" in t else f"<think>{t}" for t in texts]
+        return func(prompts = prompts, completions = replies, **kwargs)
+
+    return reward
 
 
 class _AutoReference(str):
@@ -114,7 +215,11 @@ def _content_text(content: Any) -> str:
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        return "".join(str(part.get("text", "")) for part in content if isinstance(part, dict))
+        return "".join(
+            str(text)
+            for part in content
+            if isinstance(part, dict) and (text := part.get("text")) is not None
+        )
     return "" if content is None else str(content)
 
 
@@ -160,12 +265,80 @@ def _last_line(text: str) -> Optional[str]:
 
 _NUMBER = _re.compile(r"-?(?:\d[\d,]*(?:\.(?:\d+|(?=[eE][-+]?\d)))?|\.\d+)(?:[eE][-+]?\d+)?")
 # "-$5" is negative unless it joins two numbers ("$3-$5"); a spaced "- $5" is a bullet or subtraction.
-_MINUS_BEFORE_CURRENCY = _re.compile(r"(?<![\w.,])-[$\u20ac\u00a3\u00a5]\s*$")
+_MINUS_BEFORE_CURRENCY = _re.compile(r"(?<![\w.,])-(?:\\?\$|[\u20ac\u00a3\u00a5])\s*$")
 _LATEX_GROUP_COMMA = _re.compile(r"(?<=\d)(?:,\\!|\{,\})(?=\d{3}(?!\d))")
+_UNICODE_GROUP_SPACE = r"[\u2009\u202f\u00a0]"
+_GROUP_SPACE = rf"(?:\\,|{_UNICODE_GROUP_SPACE})"
+_GROUP_SEPARATOR = _re.compile(_GROUP_SPACE)
+_TEX_ARGUMENT_SPACE = _re.compile(
+    r"((?:[_^]|\\sqrt(?:\s*\[[^\[\]]+\])?|\\[dt]?frac\s*(?:\{(?:[^{}]|\{[^{}]*\})*\}|[^\s{}]))"
+    rf"\s*[+-]?\d+){_GROUP_SPACE}(?=\d)"
+)
+# Match the entire run so a malformed group cannot leave a valid-looking suffix.
+_SPACED_INTEGER = _re.compile(
+    rf"(?<![\d.])(?<!\d\\,)(?<!\d{_UNICODE_GROUP_SPACE})"
+    rf"\d{{1,3}}(?:{_GROUP_SPACE}(\d{{3}}))+(?!\d|{_GROUP_SPACE}\d)"
+)
+_BASE_DIGITS = r"(?:\d[\d,]*(?:\.\d+)?|\.\d+)"
+_BASE_INNER = rf"\s*[+−-]?{_BASE_DIGITS}\s*"
+_BASE_ATOM = (
+    rf"(?:{_BASE_DIGITS}|(?:\\left\s*)?\({_BASE_INNER}(?:\\right\s*)?\)|\{{{_BASE_INNER}\}})"
+)
+_BASE_SUFFIX = r"\s*_\s*(?:\{\s*(\d{1,2})\s*\}|(\d{1,2})(?!\w))"
+_BASE_SUBSCRIPT = _re.compile(rf"(?<![\w.])({_BASE_ATOM}){_BASE_SUFFIX}")
+_BOXED_BASE = _re.compile(rf"(\\boxed\{{\s*[+−-]?{_BASE_ATOM})\s*\}}({_BASE_SUFFIX})")
+_EXPONENT = r"\s?(?:\^|\*\*)\s?(?:\{\s*[+-]?\d\s*\}|[+-]?\d)(?!\.?\d)"
+_UNIT_POWER = rf"(?:\s?\${_EXPONENT}\s?\$|\s?\\\({_EXPONENT}\s?\\\)|{_EXPONENT})"
+_UNIT_SPACE = r"(?:~|\\[,:;! ]|\\(?:q?quad|enspace|(?:neg)?(?:thin|med|thick)space)\b)"
+_AFTER_QUANTITY = rf"(?:(?<=[\d}}π)$])|(?<=(?<![A-Za-z])pi))(?:\s|{_UNIT_SPACE})+"
+_UNIT = (
+    r"(?:[cdkmnµμ]m|in|inch(?:es)?|ft|foot|feet|yd|yards?|mi|miles?|units?"
+    r"|(?:centi|milli|micro|nano|kilo|deci)?met(?:er|re)s?|seconds?"
+    rf"|sec(?=(?:\s*\}})?{_UNIT_POWER}(?:[\s}}$.,;:!?)]|\\[)\]])*$))"
+)
+_UNIT_WRAPPER = r"\\(?:text(?:rm|bf|it)?|[mh]box|mathrm)"
+_UNIT_SYMBOL = r"(?:kg|g|[cdkmnµμ]?m|[sNJW]|ft|in)"
+_UNIT_FACTOR = (
+    rf"(?:{_UNIT_SYMBOL}|{_UNIT_WRAPPER}\s*\{{\s*{_UNIT_SYMBOL}(?:{_UNIT_POWER})?\s*\}})"
+    rf"(?:{_UNIT_POWER})?"
+)
+_UNIT_PAIR = rf"{_UNIT_FACTOR}\s*[/·*]\s*{_UNIT_FACTOR}(?![A-Za-z])"
+_UNIT_RATIO = rf"\\[dt]?frac\s*\{{\s*{_UNIT_FACTOR}\s*\}}\s*\{{\s*{_UNIT_FACTOR}\s*\}}"
+_UNIT_EXPONENT = _re.compile(
+    rf"(?:{_AFTER_QUANTITY}|(?<=[\d}}π$])|(?<=\\\())(?:{_UNIT_PAIR}|{_UNIT_RATIO})"
+    rf"|{_UNIT_WRAPPER}\s*\{{\s*(?:sq\.\s*|[a-z]+/)?(?:{_UNIT}|[ms])\.?"
+    rf"(?:\s*\}}{_UNIT_POWER}|{_UNIT_POWER}\s*\}})"
+    rf"|(?:(?<![A-Za-z\\]){_UNIT}"
+    rf"|{_AFTER_QUANTITY}[ms]"
+    rf"|(?<![A-Za-z])(?:kg|g|[ckm]?m|N|J|W)[/·*][ms]){_UNIT_POWER}"
+)
+_UNIT_SPAN = _re.compile(
+    _AFTER_QUANTITY + r"(?:\$\$([^$\n]+)\$\$|\$([^$\n]+)\$|\\\(([^()\n]+)\\\)|\\\[([^\[\]\n]+)\\\])"
+)
+
+
+def _strip_unit_span(match) -> str:
+    inner = match[match.lastindex]
+    if "^" not in inner and "**" not in inner:
+        return match[0]
+    unit = inner.strip()
+    start = match.start(match.lastindex) + len(inner) - len(inner.lstrip())
+    power = _UNIT_EXPONENT.match(match.string, start)
+    if (power and power[0] == unit) or _re.fullmatch(rf"[ms]{_EXPONENT}", unit):
+        return " "
+    return match[0]
+
+
+def _without_unit_exponents(text: str) -> str:
+    if "^" not in text and "**" not in text:
+        return text
+    plain = _UNIT_SPAN.sub(_strip_unit_span, text) if "$" in text or "\\" in text else text
+    plain = _UNIT_EXPONENT.sub(lambda m: " " if "^" in m[0] or "**" in m[0] else m[0], plain)
+    return plain if _re.search(r"[\dπ]|\bpi\b", plain) else text
 
 
 def _last_number_text(text: str) -> Optional[str]:
-    found = _NUMBER.findall(text or "")
+    found = _NUMBER.findall(_without_unit_exponents(text or ""))
     return found[-1] if found else None
 
 
@@ -304,8 +477,34 @@ def _power_of_ten_value(match) -> tuple[int, Optional[float]]:
         return start, None
 
 
+def _join_digit_groups(text: str) -> str:
+    text = _LATEX_GROUP_COMMA.sub(",", text)
+    if not _GROUP_SEPARATOR.search(text):
+        return text
+    if "^" in text or "_" in text or r"\sqrt" in text or "frac" in text:
+        text = _TEX_ARGUMENT_SPACE.sub(r"\1 ", text)
+    mixed = set()
+    if "/" in text:
+        for fraction in _FRACTION.finditer(text):
+            if not fraction["whole"] or not fraction[2]:
+                continue
+            if fraction[3][0] in "+-" or _SPACED_INTEGER.match(text, fraction.start(3)):
+                continue
+            try:
+                if 0 < int(fraction[2].replace(",", "")) < int(fraction[3].replace(",", "")):
+                    mixed.add(fraction.start(2))
+            except ValueError:
+                mixed.add(fraction.start(2))
+    return _SPACED_INTEGER.sub(
+        lambda m: m[0] if m.start(1) in mixed else _GROUP_SEPARATOR.sub(",", m[0]), text
+    )
+
+
 def _plain_math(text: str) -> str:
-    text = _LATEX_GROUP_COMMA.sub(",", text.replace("\N{MINUS SIGN}", "-"))
+    text = _without_unit_exponents(text.replace("\N{MINUS SIGN}", "-"))
+    text = _join_digit_groups(text)
+    if "_" in text:
+        text = _BASE_SUBSCRIPT.sub(r"\1", text)
     return _FRAC_SHORTHAND.sub(
         lambda frac: f"{frac[1]}{{{frac[2] or frac[3]}}}{{{frac[4] or frac[5]}}}", text
     )
@@ -342,7 +541,8 @@ def _trailing_fraction(text: str, number_end: int) -> Optional[tuple[int, Option
 _DECIMAL = r"(?:\d+(?:\.\d+)?|\.\d+)"
 _ROOT_OR_PI = _re.compile(
     rf"([+-]?)\s*(?:({_DECIMAL})\s*(?:[×*·]|\\times|\\cdot)?\s*)?"
-    rf"(?:(?:\\pi|π|pi)|(?:\\sqrt|sqrt|√)\s*(?:\{{(-?{_DECIMAL})\}}|\((-?{_DECIMAL})\)|(-?{_DECIMAL})))"
+    rf"(?:(?:\\pi|π|pi)|(?:\\sqrt|sqrt|√)\s*"
+    rf"(?:\{{\s*(-?{_DECIMAL})\s*\}}|\(\s*(-?{_DECIMAL})\s*\)|(-?{_DECIMAL})))"
 )
 
 
@@ -352,8 +552,13 @@ def _root_or_pi_number(text: str):
     if not any(mark in text for mark in markers):
         return parse_number(text)
     # Closing prose or a lone "\]" may follow the answer line.
-    lines = reversed(text.replace("\N{MINUS SIGN}", "-").splitlines())
+    text = text.replace("\N{MINUS SIGN}", "-")
+    plain = _without_unit_exponents(text)
+    lines = reversed(plain.splitlines())
     answer = next((line for line in lines if _re.search(r"[\dπ]|\bpi\b", line)), "")
+    removed_unit = plain != text
+    if removed_unit:
+        answer = _re.sub(_UNIT_SPACE, " ", answer)
     answer = answer.strip().rstrip(".,").strip()
     if answer.endswith("</answer>"):
         answer = answer[:-9].rpartition("<answer>")[2].strip()
@@ -380,6 +585,8 @@ def _root_or_pi_number(text: str):
         sign = ""
         if not slash:
             bottom = "1"
+    if removed_unit and not bottom.strip():
+        bottom = "1"
 
     def factor(part):
         part = part.strip()
@@ -408,7 +615,29 @@ def _root_or_pi_number(text: str):
         return None
 
 
+def _numeric_answer(value: Any, mode: str) -> str:
+    text = _completion_text(value)
+    if "_" in text:
+        text = _join_digit_groups(text.replace("\N{MINUS SIGN}", "-"))
+        if r"\boxed{" in text:
+            text = _BOXED_BASE.sub(r"\1\2}", text)
+    return extract_answer(text, mode)
+
+
+def _answer_base(text: str) -> Optional[int]:
+    last = None
+    for last in _BASE_SUBSCRIPT.finditer(_without_unit_exponents(text)):
+        pass
+    if last and not _NUMBER.search(last.string, last.end()):
+        return int(last[2] or last[3])
+    return None
+
+
 def _numeric_values(reference: str, text: str):
+    if "_" in reference and "_" in text:
+        expected, actual = _answer_base(reference), _answer_base(text)
+        if expected is not None and actual is not None and expected != actual:
+            return None, None
     # If either side is unsupported, both keep the last-number extraction so equal answers still match.
     want, got = _root_or_pi_number(reference), _root_or_pi_number(text)
     if want is False or got is False:
@@ -494,6 +723,50 @@ def _uses_scientific_notation(text: str) -> bool:
     return ("^" in text or "**" in text) and _trailing_power_of_ten(text) is not None
 
 
+_COORDINATE = rf"(?:[+-]\s*)?(?:\d+\s*/\s*\d+|{_DECIMAL}|\\[dt]?frac\s*\{{\s*[+-]?\d+\s*\}}\s*\{{\s*\d+\s*\}})"
+_COORDINATES = _re.compile(rf"\s*{_COORDINATE}(?:\s*,\s*{_COORDINATE}){{1,7}}\s*")
+_ORDERED_ANSWER = _re.compile(rf"\(({_COORDINATES.pattern})\)")
+_THOUSANDS = _re.compile(r"(?<![\d.,])[1-9]\d{0,2}(?:,\d{3})+(?!\d|,\d)")
+_MATH_LAYOUT = _re.compile(
+    r"\$|\\(?:[()\[\],;:! ]|q?quad\b|(?:left|right|[bB]igg?[lr]?)(?=\s*[()]))"
+)
+_ASSIGNED = _re.compile(r"\b[A-Za-z]\s*=")
+_AND = _re.compile(r"(?:,\s*)?(?:\\text\s*\{\s*and\s*\}|\band\b)")
+
+
+def _coordinates(text: str, is_reference: bool) -> Optional[list[float]]:
+    """The numbers of an ordered answer such as (2, 3), else None."""
+    if "," not in text and "=" not in text:
+        return None
+    text = _MATH_LAYOUT.sub(" ", _plain_math(text))
+    if is_reference:
+        found = _ORDERED_ANSWER.fullmatch(text.strip(" ."))
+        inner = found[1] if found else ""
+    else:
+        plain, found = _ASSIGNED.sub("", text), None
+        for found in _ORDERED_ANSWER.finditer(plain):
+            pass
+        if found and not any(map(str.isdecimal, plain[found.end() :])):
+            inner = found[1]
+        else:
+            lines = reversed(text.splitlines())
+            line = next((line for line in lines if any(map(str.isdecimal, line))), "")
+            inner = _re.split(r":|\banswer is\b", line, flags = _re.I)[-1]
+            first = _ASSIGNED.search(inner)
+            inner = _ASSIGNED.sub("", inner[first.start() :] if first else inner)
+            inner = _AND.sub(",", inner).strip(" .*")
+    if not _COORDINATES.fullmatch(inner):
+        return None
+    # A reference "(1,234)" is one number; a reply "(100,200)" may answer "(100, 200)".
+    grouped = _THOUSANDS.sub(lambda m: m[0].replace(",", ""), inner)
+    if is_reference and "," not in grouped:
+        return None
+    if _re.search(r",\s", inner):
+        inner = grouped
+    values = [parse_number("".join(part.split())) for part in inner.split(",")]
+    return None if None in values else values
+
+
 def _numeric_match(spec: dict) -> Callable:
     mode = spec.get("extract") or "auto"
     tolerance = float(spec.get("tolerance", DEFAULT_TOLERANCE) or 0.0)
@@ -506,9 +779,17 @@ def _numeric_match(spec: dict) -> Callable:
         completions = completions or []
         scores = []
         for completion, answer in zip(completions, _answers(kwargs, len(completions))):
-            reference = extract_answer(answer, "auto") if answer is not None else ""
+            reference = _numeric_answer(answer, "auto") if answer is not None else ""
             # last_number takes the full text: parse_number needs the context around the number.
-            text = extract_answer(completion, "full" if mode == "last_number" else mode)
+            text = _numeric_answer(completion, "full" if mode == "last_number" else mode)
+            pair = _coordinates(reference, True) if mode != "last_number" else None
+            if pair is not None:
+                found = _coordinates(text, False) or []
+                same = len(found) == len(pair) and all(
+                    abs(got - want) <= tolerance for got, want in zip(found, pair)
+                )
+                scores.append(1.0 if same else 0.0)
+                continue
             want, got = _numeric_values(reference, text)
             if want is None or got is None:
                 scores.append(0.0)
@@ -668,11 +949,18 @@ def reward_names(rewards: Iterable[dict]) -> list[str]:
     return names
 
 
-def build_reward_functions(rewards: Iterable[dict]) -> tuple[list[Callable], list[float]]:
+def build_reward_functions(
+    rewards: Iterable[dict], tokenizer: Any = None
+) -> tuple[list[Callable], list[float]]:
     rewards = validate_rewards(rewards)
     funcs, weights = [], []
+    opened = tokenizer is not None and _prompt_opens_reasoning(tokenizer)
+    read = _reasoning_reader(tokenizer, opened)
     for spec, name in zip(rewards, reward_names(rewards)):
         func = _BUILDERS[spec["type"]](spec)
+        in_answer = spec["type"] in ANSWER_REWARDS and (spec.get("extract") or "auto") == "auto"
+        if read is not None:
+            func = _on_readable_replies(func, read, opened and in_answer)
         func.__name__ = name
         func.__qualname__ = name
         funcs.append(func)
@@ -682,6 +970,10 @@ def build_reward_functions(rewards: Iterable[dict]) -> tuple[list[Callable], lis
 
 def needs_answer_column(rewards: Iterable[dict]) -> bool:
     return any(spec.get("type") in ANSWER_REWARDS for spec in rewards or [])
+
+
+def _default_prompt_column(columns: list[str]) -> Optional[str]:
+    return next((c for c in (*PROMPT_COLUMN_CANDIDATES, "messages") if c in columns), None)
 
 
 def resolve_columns(
@@ -700,9 +992,7 @@ def resolve_columns(
             )
         prompt = prompt_column
     else:
-        prompt = next((c for c in PROMPT_COLUMN_CANDIDATES if c in columns), None)
-        if prompt is None and "messages" in columns:
-            prompt = "messages"
+        prompt = _default_prompt_column(columns)
         if prompt is None:
             raise GRPOConfigError(
                 "Could not find a prompt column; set grpo.prompt_column to one of: "
@@ -878,13 +1168,14 @@ def map_rows(dataset, rows_of, features: dict, empty: type, desc: str):
 
     def _batch(batch, indices):
         out = {name: [] for name in features}
+        output_columns = tuple(out.items())
         for index in range(len(indices)):
             try:
                 rows = rows_of(_Row(batch, index))
             except empty:
                 continue
             for row in rows:
-                for name, column in out.items():
+                for name, column in output_columns:
                     column.append(row[name])
         return out
 
@@ -1001,6 +1292,7 @@ def _final_assistant(value: Any) -> Optional[str]:
 _ALPACA_PROMPT = ("instruction", "input")
 _CONTEXT_QA = ("context", "question")
 _READING_PAIRS = (("passage", "question"), ("article", "question"))
+_PROMPT_PAIRS = (_ALPACA_PROMPT, _CONTEXT_QA, *_READING_PAIRS)
 _CHOICE_COLUMNS = ("choices", "options")
 
 
@@ -1037,16 +1329,24 @@ def _option_names(kind: str, labels: Optional[list], texts: list[str]) -> Option
     return [str(i + int(kind)) for i in range(len(texts))]
 
 
-def _choice_labels(dataset, column: str, answer_col: str) -> Optional[str]:
+def _choice_labels(
+    dataset, column: str, answer_col: str, prompt_columns: tuple[str, ...]
+) -> Optional[str]:
     """How answers name an option: "text", "own" label, "letter", or "0"/"1"-based number; else None."""
 
     def key(value):
         return _normalize_text(extract_answer(_answer_text(value)), False)
 
+    def rows():
+        fields = [column, answer_col, *prompt_columns]
+        for batch in dataset.select_columns(fields).iter(1000):
+            for options, answer, *prompts in zip(*(batch[c] for c in fields)):
+                if any(_content_text(p).strip() for p in prompts):
+                    yield options, answer
+
     class_label = hasattr((getattr(dataset, "features", None) or {}).get(answer_col), "int2str")
     kinds, found = ["text", "own", "letter", "0", "1"], False
-    batches = dataset.select_columns([column, answer_col]).iter(1000)
-    for options, answer in ((o, a) for b in batches for o, a in zip(b[column], b[answer_col])):
+    for options, answer in rows():
         (labels, texts), name = _choices(options), key(answer)
         if not name or not texts:
             continue
@@ -1069,21 +1369,70 @@ def _choice_labels(dataset, column: str, answer_col: str) -> Optional[str]:
     return kinds[0]
 
 
+@lru_cache(maxsize = 64)
+def _choice_prefix(name: str):
+    dot = r"\.(?!\d)" if name.isdecimal() else r"\."
+    sep = rf"(?:[ \t]*(?:[)\]][.:]?|:)|{dot}|[ \t]+(?:\.(?!\d)|-(?=[ \t]))|[ \t])"
+    return _re.compile(
+        r"(?im)^[ \t]*(?:[-*][ \t]+)?(?P<mark>\*{1,3}|_{1,3}|`{1,3}|)"
+        rf"(?:option[ \t]+)?[(\[]?{_re.escape(name)}(?:(?P=mark){sep}|{sep}(?P=mark))[ \t]*"
+    )
+
+
+_CHOICE_END = _re.compile(r"(?m)[ \t]*\r?$")
+
+
+def _lists_choice(prompt: str, name: str, text: str) -> bool:
+    return text in prompt and any(
+        prompt.startswith(text, m.end()) and _CHOICE_END.match(prompt, m.end() + len(text))
+        for m in _choice_prefix(name).finditer(prompt)
+    )
+
+
 def _with_choices(prompt: str, value: Any, kind: str) -> str:
     labels, texts = _choices(value)
-    if not texts or all(f"{text}\n" in f"{prompt}\n" for text in texts):
+    if not texts:
         return prompt
     names = _option_names(kind, labels, texts)
-    if kind == "text" or names is None:
-        lines = [f"- {text}" for text in texts]
-    elif all(
+    bullets = kind == "text" or names is None
+    if bullets or all(
         _re.match(rf"\(?{_re.escape(name)}(?: *\)|[.:](?!\d))", text)
         for name, text in zip(names, texts)
     ):
-        lines = texts  # already "A) x"; "0.5" is not option 0
+        body = prompt + "\n"
+        if all(f"{text}\n" in body for text in texts):
+            return prompt
+        lines = [f"- {text}" for text in texts] if bullets else texts
     else:
+        if all(_lists_choice(prompt, name, text) for name, text in zip(names, texts)):
+            return prompt
         lines = [f"{name}. {text}" for name, text in zip(names, texts)]
     return "\n".join([f"{prompt.strip()}\n", *lines])
+
+
+def _first_prompt_row(dataset, column: str) -> Optional[dict]:
+    def usable(value):
+        if value is None or isinstance(value, str):
+            return bool(value and value.strip())
+        try:
+            prompt_messages(value, None)
+        except EmptyPromptError:
+            return False
+        return True
+
+    if not len(dataset):
+        return None
+    fields = {column, "answers", "ground_truth", "reward_model"}
+    fields.update(prefix for prefix, prompt in _PROMPT_PAIRS if prompt == column)
+    sample = dataset.select_columns([c for c in dataset.column_names if c in fields])
+    first = sample[0]
+    if usable(first[column]):
+        return first
+    batches = dataset.select_columns([column]).iter(1000)
+    for index, value in enumerate(v for batch in batches for v in batch[column]):
+        if usable(value):
+            return sample[index]
+    return None
 
 
 def build_prompt_dataset(
@@ -1095,18 +1444,17 @@ def build_prompt_dataset(
 ):
     rewards = list(rewards)
     columns = list(getattr(dataset, "column_names", None) or [])
-    first_row = dataset[0] if len(dataset) else None
     # The worker passes the resolved selector back in for a separate eval split.
     choice = prompt_column if isinstance(prompt_column, _ChoicePrompt) else None
     if choice:
         prompt_column = choice[0] if len(choice) == 2 else tuple(choice[:-1])
         if choice[-1] not in columns:
             raise GRPOConfigError(f"Expected a {choice[-1]} column in the eval dataset.")
-    pairs = (_ALPACA_PROMPT, _CONTEXT_QA, *_READING_PAIRS)
-    pair = prompt_column if prompt_column in pairs else None
-    prompt_col, answer_col = resolve_columns(
-        columns, pair[1] if pair else prompt_column, answer_column, rewards, first_row
-    )
+    pair = prompt_column if prompt_column in _PROMPT_PAIRS else None
+    source = pair[1] if pair else prompt_column
+    column = source or _default_prompt_column(columns)
+    first_row = _first_prompt_row(dataset, column) if column in columns else None
+    prompt_col, answer_col = resolve_columns(columns, source, answer_column, rewards, first_row)
     if answer_col == prompt_col and _final_assistant((first_row or {}).get(prompt_col)) is not None:
         answer_col = None
     if not prompt_column:
@@ -1125,10 +1473,15 @@ def build_prompt_dataset(
                 f"Expected text {pair[0]} and {pair[1]} columns in the eval dataset."
             )
         pair = None
-    if not prompt_column and answer_col and isinstance((first_row or {}).get(prompt_col), str):
+    if (
+        not prompt_column
+        and answer_col
+        and (pair == _ALPACA_PROMPT or isinstance((first_row or {}).get(prompt_col), str))
+    ):
+        prompt_columns = pair if pair == _ALPACA_PROMPT else (prompt_col,)
         for name in _CHOICE_COLUMNS:
             if name in columns and name not in (prompt_col, answer_col):
-                kind = _choice_labels(dataset, name, answer_col)
+                kind = _choice_labels(dataset, name, answer_col, prompt_columns)
                 if kind:
                     choice = _ChoicePrompt((*(pair or (prompt_col,)), name))
                     choice.labels = kind
@@ -1157,8 +1510,7 @@ def build_prompt_dataset(
         elif pair == _CONTEXT_QA:
             prompt = _content_text(prompt).strip()
         if choice and isinstance(prompt, str) and prompt.strip():
-            # The keyword changes the datasets.map cache key, so cached "A. A ) 14" rows are rebuilt.
-            prompt = _with_choices(prompt, example[choice[-1]], kind = choice.labels)
+            prompt = _with_choices(prompt, example[choice[-1]], choice.labels)
         # The context can mention every option without listing its label.
         if pair and pair != _ALPACA_PROMPT and isinstance(prompt, str) and prompt.strip():
             prefix = _content_text(example[pair[0]]).strip()

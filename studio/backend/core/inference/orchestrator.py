@@ -19,6 +19,7 @@ import os
 import signal
 from loggers import get_logger
 from core.inference.inference_gate import holds_inference
+from core.inference.usage_cap import TokenLimitReached, meters_worker_reply
 from core.inference import pc_restart_guard
 from core.inference.engine_specs import is_managed_engine
 from utils.gpu_memory_events import invalidates_gpu_memory as _invalidates_gpu_memory
@@ -481,8 +482,10 @@ def _mirrored_model_entry(model_info: dict, model_name: str) -> dict:
         "audio_family": model_info.get("audio_family"),
         "audio_options": model_info.get("audio_options"),
         "gguf_variant": model_info.get("gguf_variant"),
+        "gguf_file": model_info.get("gguf_file"),
         "precision_folder": model_info.get("precision_folder"),
         "audio_workflows": model_info.get("audio_workflows"),
+        "audio_tools": model_info.get("audio_tools"),
         "audio_reference_text": model_info.get("audio_reference_text"),
         "audio_required_inputs": model_info.get("audio_required_inputs"),
         "audio_clone": model_info.get("audio_clone"),
@@ -2435,6 +2438,9 @@ class InferenceOrchestrator:
             if audio_cpp_model:
                 # The worker picks its backend from this: a Hub id alone does not say audio.cpp.
                 sub_config["audio_cpp"] = True
+                sub_config["gguf_variant"] = (
+                    config.audio_cpp.exact_file or sub_config["gguf_variant"]
+                )
                 if audio_load_runs_on_cpu(
                     getattr(config, "audio_type", None), audio_device, config.audio_cpp
                 ):
@@ -3368,6 +3374,7 @@ class InferenceOrchestrator:
                 estimate_message_tokens,
                 messages_without_unpriced_media,
                 prompt_budget,
+                reply_lends,
                 retrieval_budget,
                 truncate_oldest_messages,
             )
@@ -3565,11 +3572,17 @@ class InferenceOrchestrator:
                     prompt_budget(context_length, fit_max_tokens), compaction_headroom_ratio
                 )
                 - int(truncation.get("prompt_tokens_after") or 0),
+                lent = reply_lends(
+                    context_length,
+                    fit_max_tokens,
+                    int(truncation.get("prompt_tokens_after") or 0),
+                ),
                 # A rescued refusal may evict messages; archive them without recall.
                 recall_done = (recall_done and not released) or not truncation["fits"],
                 recall_budget_tokens = recall_budget,
                 count_tokens = _count,
                 cancel_check = lambda: bool(cancel_event is not None and cancel_event.is_set()),
+                background = True,
             )
             fitted = recall["conversation"]
             truncation = {**truncation, **recall["counts"]}
@@ -4028,7 +4041,7 @@ class InferenceOrchestrator:
                 top_p = top_p,
                 top_k = top_k,
                 min_p = min_p,
-                max_new_tokens = notes_tokens or cut_replies.cap(max_new_tokens),
+                max_new_tokens = notes_tokens or cut_replies.cap(reply_cap),
                 repetition_penalty = repetition_penalty,
                 cancel_event = cancel_event,
                 tools = turn_tools,
@@ -4073,6 +4086,9 @@ class InferenceOrchestrator:
                     if isinstance(chunk, str):
                         last = chunk
                     yield chunk
+            except TokenLimitReached:
+                turn_stats["stats"] = {"finish_reason": "length"}
+                raise
             finally:
                 if close_stream:
                     close = getattr(stream, "close", None)
@@ -4112,6 +4128,7 @@ class InferenceOrchestrator:
 
         # Same profile as the renderer, so no tool is dropped over a marker this model ignores.
         from core.inference.chat_template_helpers import (
+            calls_are_plain_json,
             mapped_chat_template,
             markup_for_tokenizer,
             renderable_tool_catalog,
@@ -4139,6 +4156,10 @@ class InferenceOrchestrator:
             else None,
             max_new_tokens,
             reasoning_prefilled,
+        )
+        # Without a cap transformers sizes the reply to the free room; MLX reads the window as no cap itself.
+        reply_cap = (
+            max_new_tokens if _model_info.get("is_mlx") or cut_replies.left is not None else None
         )
         _request_branch = list(initial)
         _request_ids = {id(message) for message in initial}
@@ -4410,6 +4431,8 @@ class InferenceOrchestrator:
                 active_model_name = self.active_model_name,
                 template = _mapped_tpl,
             ),
+            # After the catalog, which resolves the native template.
+            calls_in_plain_json = calls_are_plain_json(_model_info, tools, _mapped_tpl),
             single_turn = _single_turn,
             messages = initial,
             tools = tools,
@@ -4449,6 +4472,7 @@ class InferenceOrchestrator:
             count_text = _count_text if _counts else None,
         )
 
+    @meters_worker_reply
     def generate_with_adapter_control(
         self,
         use_adapter: Optional[Union[bool, str]] = None,
@@ -4480,6 +4504,7 @@ class InferenceOrchestrator:
             if callable(close):
                 close()
 
+    @meters_worker_reply
     @holds_inference
     def _generate_inner(
         self,
@@ -4963,6 +4988,8 @@ class InferenceOrchestrator:
                             entry = self.models.get(expected_model)
                             if entry is not None:
                                 entry.update(resp["audio_runtime"])
+                                if entry.get("audio_cpu"):
+                                    entry.pop("audio_memory_warning", None)
 
                         if rtype == "audio_done":
                             if cancel_event is not None and cancel_event.is_set():
@@ -5052,6 +5079,7 @@ class InferenceOrchestrator:
             extra_audio_arrays = extra_audio_arrays,
         )
 
+    @functools.partial(meters_worker_reply, in_pieces = True)
     @holds_inference
     def generate_audio_input_response(
         self,

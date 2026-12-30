@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
+from core.inference.torch_free import torch_absent, torch_required_for
 from loggers import get_logger
 
 logger = get_logger(__name__)
@@ -683,6 +684,8 @@ def status() -> dict:
         "supported": supported,
         "reason": None
         if supported
+        else torch_required_for("Mask from text")
+        if torch_absent()
         else "Mask from text needs PyTorch and transformers 5 (Python 3.10 or newer); this install lacks one of them.",
         "downloaded": path is not None,
         "loaded": bool(segmenter is not None and segmenter.loaded),
@@ -758,8 +761,9 @@ def _resident_cuda_ordinal() -> Optional[int]:
 def _cuda_free_mib(ordinal: int) -> tuple[Optional[int], Optional[int]]:
     """Adds this process's allocator cache: parking leaves SAM's emptied weights there, so driver free reads low."""
     try:
+        from core.inference.diffusion_memory import credit_page_cache
         from utils.hardware import trusted_mem_get_info
-        free, total = trusted_mem_get_info(ordinal)
+        free, total = credit_page_cache(*trusted_mem_get_info(ordinal), ordinal)
     except Exception:  # noqa: BLE001
         return None, None
     try:

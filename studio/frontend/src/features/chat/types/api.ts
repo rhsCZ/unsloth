@@ -63,6 +63,7 @@ export interface ListLorasResponse {
 }
 
 export interface LoadModelRequest {
+  strata_local_only?: boolean;
   engine_parallelism?: "tensor" | "pipeline" | "data";
   engine_precision?: "auto" | "bf16" | "fp16" | "int4" | "int8" | "fp8";
   engine_kv_cache_dtype?: "auto" | "fp8";
@@ -173,6 +174,7 @@ export interface GgufVariantDetail {
   update_available?: boolean;
   partial?: boolean;
   dependency_key?: string | null;
+  audio_tools?: string[] | null;
   engram_precision?: string | null;
   engram_ready?: string[];
 }
@@ -246,6 +248,7 @@ export interface LoadModelResponse {
   is_audio?: boolean;
   audio_type?: string | null;
   audio_workflows?: string[] | null;
+  audio_tools?: string[] | null;
   audio_device_fallback?: "cpu" | null;
   has_audio_input?: boolean;
   has_video_input?: boolean;
@@ -373,12 +376,15 @@ export interface InferenceStatusResponse {
   is_diffusion?: boolean;
   diffusion_requested_ngl?: number | null;
   gguf_variant?: string | null;
+  audio_gguf_file?: string | null;
   memory_warning?: string | null;
+  gpu_memory_squeezed?: boolean | null;
   is_audio?: boolean;
   audio_type?: string | null;
   audio_family?: string | null;
   audio_options?: unknown;
   audio_workflows?: string[] | null;
+  audio_tools?: string[] | null;
   audio_reference_text?: "required" | "optional" | "unused" | null;
   audio_options_by_workflow?: Record<string, unknown> | null;
   audio_workflow_tasks?: Record<string, string> | null;
@@ -565,6 +571,12 @@ export interface ApiMonitorQueue {
   free: number;
 }
 
+export interface ApiMonitorModel {
+  model: string;
+  context_length?: number | null;
+  queue?: ApiMonitorQueue | null;
+}
+
 export interface ApiMonitorResponse {
   status: "idle" | "ready" | "generating";
   server_time?: number;
@@ -572,6 +584,8 @@ export interface ApiMonitorResponse {
   context_length?: number | null;
   active_requests: number;
   queue?: ApiMonitorQueue | null;
+  /** Can serve while `active_model` is null; older backends omit it. */
+  additional_models?: ApiMonitorModel[];
   /** Only false means disabled; older backends omit it. */
   logging_enabled?: boolean;
   entries: ApiMonitorEntry[];
@@ -688,8 +702,10 @@ export interface OpenAIChatCompletionsRequest {
   mcp_enabled?: boolean;
   mcp_image?: string;
   image_generator?: string;
+  confirm_paid_images?: boolean;
   create_image_server?: string;
   temporary_chat?: boolean;
+  temporary_chat_draft?: string;
   studio_tool_history?: boolean;
   confirm_tool_calls?: boolean;
   /** "ask" every call, "auto" unsafe only, "off" never, "full" never and no sandbox. Unset = ask. */
@@ -701,6 +717,7 @@ export interface OpenAIChatCompletionsRequest {
     kb_ids?: string[];
     project_id?: string;
     thread_id?: string;
+    main_thread_id?: string;
     default_top_k: number;
     mode: "hybrid" | "lexical" | "dense";
     autoinject?: boolean;
@@ -719,6 +736,7 @@ export interface OpenAIChatCompletionsRequest {
   max_tool_calls_per_message?: number;
   tool_call_timeout?: number;
   background_tool_calls?: boolean;
+  no_questions?: "skipped" | "queued";
   session_id?: string;
   user_message_id?: string;
   cancel_id?: string;
@@ -762,6 +780,7 @@ export interface OpenAIChatChunk {
   timings?: Record<string, number>;
   quote_cut?: boolean;
   repeating?: boolean;
+  token_limit?: boolean;
   reasoning_checkpoint?: boolean;
   context_truncated?: {
     dropped_messages: number;
@@ -782,7 +801,7 @@ export interface OpenAIChatChunk {
     checkpoint_started?: boolean;
     manual?: boolean;
     summarized?: boolean;
-    summary_source?: "unsloth";
+    summary_source?: "unsloth" | "provider";
     summary_failed?: boolean;
     summary_covered?: number;
     boundary_anchor?: string;

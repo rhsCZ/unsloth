@@ -85,6 +85,7 @@ class AssistantConfig(BaseModel):
     deepResearch: Optional[bool] = None
     codeTools: Optional[bool] = None
     knowledgeBaseId: Optional[Annotated[str, Field(max_length = 256)]] = None
+    projectId: Optional[Annotated[str, Field(max_length = 128)]] = None
     contextMessages: Optional[int] = Field(default = None, ge = 1, le = cards.MAX_CONTEXT_MESSAGES)
     replyLanguage: Optional[ShortText] = None
     mcpTools: Optional[bool] = None
@@ -149,6 +150,7 @@ class PersonaCreate(BaseModel):
     name: Name
     description: LongText = ""
     isDefault: bool = False
+    characterId: Optional[Id] = None
 
 
 class PersonaUpdate(BaseModel):
@@ -531,7 +533,9 @@ def list_personas():
 @personas_router.post("", status_code = 201)
 def create_persona(payload: PersonaCreate):
     try:
-        return db.create_persona(payload.name, payload.description, payload.isDefault)
+        return db.create_persona(
+            payload.name, payload.description, payload.isDefault, payload.characterId
+        )
     except db.CharacterLimitReached as exc:
         raise HTTPException(status_code = 409, detail = str(exc)) from None
 

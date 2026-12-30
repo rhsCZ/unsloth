@@ -1867,24 +1867,43 @@ def _with_clean_parameters(tool):
     return {**tool, "parameters": _without_null_keys(tool["parameters"])}
 
 
-def _without_left_out(value, schema):
+def _refuses_null(schema):
+    if not isinstance(schema, dict) or schema.get("nullable") or schema.get("default", 0) is None:
+        return False
+    if any(schema.get(key) for key in ("$ref", "anyOf", "oneOf", "allOf")):
+        return False
+    kinds, values = schema.get("type"), schema.get("enum")
+    if not kinds or (isinstance(values, list) and None in values):
+        return False
+    return "null" not in kinds if isinstance(kinds, list) else kinds != "null"
+
+
+def _without_left_out(value, schema, foreign):
     schema = schema if isinstance(schema, dict) else {}
     if any(schema.get(key) for key in ("$ref", "anyOf", "oneOf", "allOf")):
         return value  # what it requires is written elsewhere
-
-    def part(name, kind):
-        found = schema.get(name)
-        return found if isinstance(found, kind) else kind()
-
-    if isinstance(value, dict):
-        return {
-            key: _without_left_out(item, part("properties", dict).get(key))
-            for key, item in value.items()
-            if item is not None or key in part("required", list)
-        }
-    if isinstance(value, list):
-        return [_without_left_out(item, part("items", dict)) for item in value]
-    return value
+    if not foreign and schema.get("additionalProperties") not in (None, False):
+        return value
+    properties, required = schema.get("properties"), schema.get("required")
+    properties = properties if isinstance(properties, dict) else {}
+    required = required if isinstance(required, list) else ()
+    result = value
+    array = isinstance(value, list)
+    for key, item in enumerate(value) if array else value.items():
+        child = schema.get("items") if array else properties.get(key)
+        if item is None:
+            if array or key in required or not (foreign or _refuses_null(child)):
+                continue
+            if result is value:
+                result = value.copy()
+            del result[key]
+        elif isinstance(item, (dict, list)) and (foreign or child):
+            cleaned = _without_left_out(item, child, foreign)
+            if cleaned is not item:
+                if result is value:
+                    result = value.copy()
+                result[key] = cleaned
+    return result
 
 
 def _function_and_properties(tool):
@@ -1901,8 +1920,8 @@ def _without_dataset_nulls(conversations, tools):
 
     def convert(function):
         name, arguments = function.get("name"), function.get("arguments")
-        if not isinstance(arguments, dict) or all(
-            value is not None for value in arguments.values()
+        if not isinstance(arguments, dict) or not any(
+            value is None or isinstance(value, (dict, list)) for value in arguments.values()
         ):
             return arguments
         if not schemas:
@@ -1927,7 +1946,7 @@ def _without_dataset_nulls(conversations, tools):
             foreign = nulls & set().union(*declared.values())
         else:
             foreign = nulls - declared[name]
-        return _without_left_out(arguments, schema) if foreign else arguments
+        return _without_left_out(arguments, schema, bool(foreign))
 
     conversations = _with_arguments(conversations, convert)
     for tool in tools:
@@ -7098,26 +7117,105 @@ def _fused_head_backbone_attr(model):
     if prefix and prefix in model._modules:
         return None
     decoder = model._modules.get("model")
-    if decoder is None or decoder is model or not isinstance(decoder, PreTrainedModel):
+    if decoder is None:
+        # Llama 4 and Nemotron 3 Omni keep the head inside `language_model`.
+        inner = model._modules.get("language_model")
+        try:
+            if isinstance(inner, PreTrainedModel) and inner.get_output_embeddings() is not None:
+                return _NESTED_CAUSAL_LM
+        except Exception:
+            pass
+        return None
+    if decoder is model or not isinstance(decoder, PreTrainedModel):
         return None
     return "model"
 
 
-def _fused_head_backbone_forward(model, fused_forward, backbone, *args, **kwargs):
-    # The prefix changes only during the fused call, so checkpoint key handling keeps the class's own.
+_NESTED_CAUSAL_LM = "_unsloth_nested_causal_lm"
+
+
+class _FusedHeadModel:
+    """The `self` of TRL's fused forward, so that nothing is set on the model."""
+
+    def __init__(
+        self,
+        model,
+        backbone,
+        head = None,
+    ):
+        # Transformers 4: TRL reads `.model` of a vision model.
+        self._model, self.base_model, self.model = model, backbone, backbone
+        if head is not None:
+            self.get_output_embeddings = lambda: head
+
+    def __getattr__(self, name):
+        return getattr(self.__dict__["_model"], name)
+
+
+def _head_input_forward(head, forward, *args, **kwargs):
+    import torch
+
+    found, caller = [], threading.get_ident()
+
+    def keep(head, inputs):
+        if not torch.compiler.is_compiling() and threading.get_ident() != caller:
+            return None
+        found.append(inputs[0])
+        return (inputs[0][:, -1:], *inputs[1:])  # one row of logits, not one per token
+
+    handle = head.register_forward_pre_hook(keep)
+    try:
+        outputs = forward(*args, **kwargs)
+    finally:
+        handle.remove()
+    outputs["last_hidden_state"] = found[-1]
+    return outputs
+
+
+def _fused_head_router_loss(text_config, router_logits, attention_mask, loss):
+    if not router_logits:
+        return loss.new_zeros(())
+    from transformers.models.mixtral import modeling_mixtral
+
+    experts, top_k = router_logits[0].shape[-1], text_config.num_experts_per_tok
+    return modeling_mixtral.load_balancing_loss_func(
+        router_logits, experts, top_k, attention_mask
+    ).to(loss.device)
+
+
+def _fused_head_backbone_forward(model, fused_forward, backbone, unfused_forward, *args, **kwargs):
     if not kwargs.get("fused_lm_head", False):
         return fused_forward(*args, **kwargs)
-    own = model.__dict__
-    missing = object()
-    before = own.get("base_model_prefix", missing)
-    own["base_model_prefix"] = backbone
-    try:
-        return fused_forward(*args, **kwargs)
-    finally:
-        if before is missing:
-            own.pop("base_model_prefix", None)
-        else:
-            own["base_model_prefix"] = before
+    head = None
+    if backbone == _NESTED_CAUSAL_LM:
+        head = model._modules["language_model"].get_output_embeddings()
+        run = functools.partial(_head_input_forward, head, unfused_forward)
+    else:
+        run = model._modules[backbone]
+    text_config = model.config.get_text_config()
+    if not kwargs.get("output_router_logits", getattr(text_config, "output_router_logits", False)):
+        return fused_forward.__func__(_FusedHeadModel(model, run, head), *args, **kwargs)
+
+    # TRL 1.15 wants `config.num_experts`, later ones `outputs.router_logits`: Llama 4 lacks one or the other.
+    router_logits = None
+
+    def decoder(*args, **kwargs):
+        nonlocal router_logits
+        outputs = run(*args, **{**kwargs, "output_router_logits": True})
+        router_logits = getattr(outputs, "router_logits", None)
+        return outputs
+
+    kwargs["output_router_logits"] = False
+    outputs = fused_forward.__func__(_FusedHeadModel(model, decoder, head), *args, **kwargs)
+    aux_loss = _fused_head_router_loss(
+        text_config, router_logits, kwargs.get("attention_mask"), outputs.loss
+    )
+    coef = kwargs.get("router_aux_loss_coef")
+    if coef is None:
+        coef = getattr(text_config, "router_aux_loss_coef", 0.0)
+    outputs["loss"] = outputs.loss + coef * aux_loss
+    outputs["aux_loss"] = aux_loss
+    return outputs
 
 
 def fix_transformers_trainer_removed_attributes():
@@ -7156,14 +7254,21 @@ def fix_trl_fused_lm_head_backbone():
     @functools.wraps(original)
     def add_fused_lm_head(model, *args, **kwargs):
         previous = model.__dict__.get("forward")
+        unfused_forward = model.forward
         result = original(model, *args, **kwargs)
         backbone = _fused_head_backbone_attr(model)
         fused_forward = model.__dict__.get("forward")
-        if backbone is None or fused_forward is None or fused_forward is previous:
+        if (
+            backbone is None
+            or fused_forward is previous
+            or not isinstance(fused_forward, types.MethodType)
+        ):
             return result
-        # A partial, not a closure: a deepcopy rebinds both the model and fused_forward to the copy.
+        # A partial, not a closure: a deepcopy rebinds the model and both forwards to the copy.
         forward = functools.update_wrapper(
-            functools.partial(_fused_head_backbone_forward, model, fused_forward, backbone),
+            functools.partial(
+                _fused_head_backbone_forward, model, fused_forward, backbone, unfused_forward
+            ),
             fused_forward,
             updated = (),
         )
@@ -7320,7 +7425,7 @@ def patch_trainer_resume_converted_weights():
             is_peft
             and original is load_from_checkpoint
             and isinstance(checkpoint_dir, (str, os.PathLike))
-            and "ref" in peft.peft_config
+            and len(peft.peft_config) > 1
             and peft.active_adapters == ["default"]
             and any(
                 os.path.isfile(os.path.join(checkpoint_dir, name))
@@ -7352,7 +7457,7 @@ def patch_trainer_resume_converted_weights():
                 peft.load_adapter = load_adapter
                 try:
                     result = call()
-                    if root_policy and "ref" in loaded and "default" not in loaded:
+                    if root_policy and loaded and "default" not in loaded:
                         load_adapter(checkpoint_dir, "default", is_trainable = True)
                     return result
                 finally:
@@ -9536,7 +9641,8 @@ def check_vllm_torch_sm100_compatibility():
     try:
         import torch
 
-        if not torch.cuda.is_available():
+        # ROCm capabilities are gfx versions: RDNA2 (gfx103x) reads as (10, 3), which matches SM100.
+        if not torch.cuda.is_available() or _is_rocm_torch(torch):
             return
 
         has_sm100 = False
@@ -9580,7 +9686,7 @@ def fix_vllm_pdl_blackwell():
     try:
         import torch
 
-        if not torch.cuda.is_available():
+        if not torch.cuda.is_available() or _is_rocm_torch(torch):
             return
 
         has_sm100 = False
@@ -9699,9 +9805,12 @@ def _sdpa_cudnn_d256_sm100_devices():
     try:
         import torch
 
-        if not torch.cuda.is_available() or getattr(torch.version, "hip", None):
+        if not torch.cuda.is_available() or _is_rocm_torch(torch):
             return frozenset()
-        cudnn_version = torch.backends.cudnn.version()
+        try:
+            cudnn_version = torch.backends.cudnn.version()
+        except Exception:  # raises when another cuDNN is on the library path: unknown stays guarded
+            cudnn_version = None
         return frozenset(
             i
             for i in range(torch.cuda.device_count())
@@ -9926,7 +10035,7 @@ def _sdpa_cudnn_known_bad_devices():
     try:
         import torch
 
-        if not torch.cuda.is_available() or getattr(torch.version, "hip", None):
+        if not torch.cuda.is_available() or _is_rocm_torch(torch):
             return frozenset(), frozenset()
         cudnn_version = torch.backends.cudnn.version()
         capabilities = [
@@ -10367,9 +10476,10 @@ def _torch_refuses_wide_heads(device):
             return None
         q = torch.empty(1, 1, 16, 512, device = device, dtype = torch.float16)
         params = cuda.SDPAParams(q, q, q, None, 0.0, False, False)
-        if cuda.can_use_flash_attention(params, False) or cuda.can_use_efficient_attention(
-            params, False
-        ):
+        with torch.cuda.device(device):
+            takes = cuda.can_use_flash_attention(params, False)
+            takes = takes or cuda.can_use_efficient_attention(params, False)
+        if takes:
             return False
         return True if both_on() else None
 
@@ -10940,6 +11050,23 @@ class _AudioResampler:
                         records.clear()
 
 
+_UNREADABLE_SOUND = "Unsloth cannot read the sound of this file. Save it with AAC, MP3 or WAV sound and add it again."
+
+
+# Keep these two identical to studio/backend/utils/media_tracks.py.
+def _audio_readable(stream):
+    return getattr(stream, "codec_context", stream) is not None
+
+
+def _audio_sound_track(container):
+    best = getattr(container.streams, "best", None)
+    stream = best("audio") if best is not None else container.streams.audio[0]
+    for track in (stream, *container.streams.audio) if stream is not None else ():
+        if _audio_readable(track):
+            return track
+    raise ValueError(_UNREADABLE_SOUND)
+
+
 def _audio_decode_with_av(source, stream_index = None):
     """Mono float32 at the native rate. Keep identical to studio/backend/utils/datasets/audio_decode.py."""
     import av
@@ -10954,9 +11081,7 @@ def _audio_decode_with_av(source, stream_index = None):
         # stream_index is the container's absolute stream index, as torchcodec reads it; None is the best audio stream.
         try:
             if stream_index is None:
-                # torchcodec also uses av_find_best_stream; PyAV < 13 has no wrapper, so take the first audio track there.
-                best = getattr(container.streams, "best", None)
-                stream = best("audio") if best is not None else container.streams.audio[0]
+                stream = _audio_sound_track(container)
             else:
                 stream = container.streams[stream_index]
         except IndexError:
@@ -10965,6 +11090,8 @@ def _audio_decode_with_av(source, stream_index = None):
             ) from None
         if stream.type != "audio":
             raise ValueError(f"stream {stream_index} is not an audio stream")
+        if not _audio_readable(stream):
+            raise ValueError(_UNREADABLE_SOUND)
         for frame in container.decode(stream):
             if resampler is None:
                 rate = int(frame.sample_rate or 0)
@@ -11000,6 +11127,9 @@ def _audio_read_mono(source, stream_index = None):
         try:
             return _audio_decode_with_av(source, stream_index)
         except Exception as av_error:  # noqa: BLE001
+            if str(av_error) == _UNREADABLE_SOUND:
+                name = f"{os.path.basename(source)}: " if isinstance(source, str) else ""
+                raise ValueError(name + _UNREADABLE_SOUND) from av_error
             raise RuntimeError(
                 f"audio could not be decoded by soundfile ({sf_error}) or PyAV ({av_error})"
             ) from av_error
@@ -12323,6 +12453,80 @@ def patch_peft_normed_embeddings():
     TrainableTokensLayer.forward_adapters = forward_adapters
 
 
+def patch_peft_token_rows_head_bias():
+    """trainable_token_indices: PEFT hides the output head's bias (TRL's fused DPO / KTO loss reads it), and before 0.22 its forward drops it."""
+    try:
+        import torch
+        from peft.tuners.trainable_tokens.layer import TrainableTokensLayer
+        from peft.utils.other import TrainableTokensWrapper
+    except ImportError:
+        return
+    if not hasattr(TrainableTokensWrapper, "bias"):
+        # An embedding has no bias: the AttributeError then goes on to PEFT's own lookup.
+        TrainableTokensWrapper.bias = property(lambda self: self.original_module.bias)
+
+    original = getattr(TrainableTokensLayer, "forward_adapters", None)
+    names = getattr(getattr(inspect.unwrap(original), "__code__", None), "co_names", ())
+    if (
+        "get_merged_weights" not in names
+        or "bias" in names
+        or getattr(original, "_unsloth_head_bias", False)
+    ):
+        return
+
+    @functools.wraps(original)
+    def forward_adapters(self, x, active_adapters, *args, **kwargs):
+        out = original(self, x, active_adapters, *args, **kwargs)
+        base = self.base_layer
+        # Disabled, merged or without an adapter, PEFT calls the head itself, bias included.
+        if self.disable_adapters or self.merged or not active_adapters:
+            return out
+        if not isinstance(base, torch.nn.Linear) or base.bias is None:
+            return out
+        return out + base.bias.to(out.dtype)
+
+    forward_adapters._unsloth_head_bias = True
+    TrainableTokensLayer.forward_adapters = forward_adapters
+
+
+def patch_peft_slow_adapter_filter():
+    """PEFT 0.22 compares every key with every LoRA module in each save: gpt-oss has one module per expert."""
+    try:
+        from peft.utils import save_and_load
+        from peft.tuners.tuners_utils import _get_tuner_state_dict_key_prefixes
+
+        original = save_and_load._filter_state_dict_for_adapter_name
+        arguments = ["state_dict", "unwanted_adapter_names", "model"]
+        if (
+            hasattr(original, "__wrapped__")
+            or list(inspect.signature(original).parameters) != arguments
+            or "for prefix in prefixes:" not in inspect.getsource(original)
+        ):
+            return
+    except (ImportError, AttributeError, OSError, TypeError, ValueError):
+        return
+
+    @functools.wraps(original)
+    def _filter_state_dict_for_adapter_name(state_dict, unwanted_adapter_names, model):
+        unwanted = set(unwanted_adapter_names)
+        if not unwanted:
+            return dict(state_dict)
+        prefixes = _get_tuner_state_dict_key_prefixes(model)
+        endings = tuple(f".{name}" for name in unwanted)
+
+        def is_unwanted(key):
+            if key.endswith(endings):
+                return True
+            parts = key.split(".")
+            return any(
+                part in unwanted and ".".join(parts[:i]) in prefixes for i, part in enumerate(parts)
+            )
+
+        return {key: value for key, value in state_dict.items() if not is_unwanted(key)}
+
+    save_and_load._filter_state_dict_for_adapter_name = _filter_state_dict_for_adapter_name
+
+
 def patch_peft_shared_active_adapter():
     """Compiled layers guard on peft's shared active-adapter str; TRL DPO's ref switch broke Gemma 4 E2B recompute."""
     try:
@@ -13283,6 +13487,17 @@ def _is_vllm_needs_transformers_v5_error(error) -> bool:
         message = str(current).lower()
         if "support for transformers v4" in message and "removed in vllm" in message:
             return True
+        # Newer lazy vLLM imports a transformers 5 name before its own version check.
+        if isinstance(current, ImportError) and (
+            "cannot import name 'PreTrainedConfig' from 'transformers'" in str(current)
+        ):
+            try:
+                if TrueVersion(importlib_version("transformers")).major == 4 and TrueVersion(
+                    importlib_version("vllm")
+                ) >= TrueVersion("0.24"):
+                    return True
+            except (PackageNotFoundError, ValueError):
+                pass
         current = getattr(current, "__cause__", None) or getattr(current, "__context__", None)
     return False
 
@@ -14222,6 +14437,40 @@ def fix_transformers_torchao_checkpoint_message():
 
     from_dict.__unsloth_patched__ = True
     TorchAoConfig.from_dict = classmethod(from_dict)
+    return True
+
+
+def fix_peft_seq2seq_generation_hook():
+    """Transformers 5.18 renamed a method (same arguments) that PEFT < 0.22 saves and restores, so T5 / BART adapters raised."""
+    try:
+        from transformers.generation.utils import GenerationMixin
+
+        renamed = GenerationMixin._maybe_prepare_encoder_kwargs_for_generation
+        if TrueVersion(importlib_version("peft")) >= TrueVersion("0.22.0") or hasattr(
+            GenerationMixin, "_prepare_encoder_decoder_kwargs_for_generation"
+        ):
+            return False
+        from peft.peft_model import PeftModelForSeq2SeqLM
+
+        prepare = PeftModelForSeq2SeqLM.prepare_inputs_for_generation
+        arguments = inspect.signature(GenerationMixin.prepare_inputs_for_generation).parameters
+    except Exception:
+        return False
+    # Transformers 5.24 renamed past_key_values: PEFT's prefix would be silently ignored in generate.
+    cache_name = "cache" if "cache" in arguments else "past_key_values"
+
+    @functools.wraps(prepare)
+    def prepare_inputs_for_generation(self, *args, **kwargs):
+        if self.active_peft_config.peft_type not in ("PREFIX_TUNING", "CARTRIDGE"):
+            return prepare(self, *args, **kwargs)
+        kwargs.pop("task_ids", None)
+        inputs = self.base_model_prepare_inputs_for_generation(*args, **kwargs)
+        if kwargs.get("is_first_iteration"):
+            inputs[cache_name] = self.get_prompt(inputs["decoder_input_ids"].shape[0])
+        return inputs
+
+    PeftModelForSeq2SeqLM.prepare_inputs_for_generation = prepare_inputs_for_generation
+    GenerationMixin._prepare_encoder_decoder_kwargs_for_generation = renamed
     return True
 
 

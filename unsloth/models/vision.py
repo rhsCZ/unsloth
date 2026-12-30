@@ -2,6 +2,7 @@
 # Copyright 2023-present Daniel Han-Chen & the Unsloth team. All rights reserved.
 
 from .._lora_init_seed import seed_default_lora_init
+from .._no_network import loads_without_network
 import torch
 from transformers import (
     BitsAndBytesConfig,
@@ -162,6 +163,14 @@ def _is_bare_feature_extractor(processor):
     return isinstance(processor, FeatureExtractionMixin)
 
 
+def _run_custom_datatype(code, root):
+    """Runs a model's registered dtype code (`register_custom_dtype`) with `name` and `module` of every module of `root`."""
+    code = compile(code, "<custom dtype>", "exec")
+    with torch.no_grad():
+        for name, module in root.named_modules():
+            exec(code, globals(), {"name": name, "module": module})
+
+
 def _keep_classifier_padding_side(model, tokenizer, tokenizer_name, **hub_kwargs):
     """A BERT classifier counts positions from the left, so non-generating models keep their published side."""
     from ..save import _never_generates
@@ -234,6 +243,8 @@ from ._utils import (
     _trusted_remote_code_commit,
     _cast_text_only_prequantized_params,
     _select_moe_detection_targets,
+    explain_router_option_error,
+    move_router_options_onto_config,
     set_task_config_attr,
     _unsloth_freeze_norm_running_stats,
     arm_gradient_checkpointing,
@@ -241,6 +252,7 @@ from ._utils import (
     set_module_gradient_checkpointing,
     switch_training_mode,
     _is_seq2seq_lm_config,
+    _own_pad_token_id,
     _set_generate_param,
 )
 from ._utils import *
@@ -248,6 +260,7 @@ from ._utils import _ignore_block_swap_params_for_ddp
 from .._gc_kwargs import _gc_keep_layers_env
 from ._utils import generation_checkpointing_mode
 from ._utils import eval_generate_state, restore_eval_generate_state
+from ._utils import keep_processor_padding_side, set_processor_padding_side
 from ._generation_blas import with_generation_blas
 from ._decode_promote import generate_with_decode_promote, demote_for_training
 from ._frozen_prefix import install_frozen_prefix_skip
@@ -265,6 +278,7 @@ from ._lora_fold_generate import lora_fold_generate as _lora_fold_generate
 from ._utils import estimate_training_reserve_bytes as _zoo_reserve_estimate
 from ._remote_code_buffers import restore_remote_code_non_persistent_buffers
 from ._custom_dtype import cast_mixed_linear_inputs, resolve_dtype, trusted_custom_dtype
+from ._load_env import load_disables_compile, load_env
 from ._mamba_lora import patch_mamba_fused_lora
 from .remote_code_shims import apply_remote_code_shims
 from .grouped_linear_lora import register_grouped_linear_lora
@@ -320,6 +334,7 @@ from .loader_utils import (
     _restore_dropped_fp8_scales,
     _dequantize_multihead_attention_out_proj,
     _prepare_compressed_tensors_model,
+    unpack_compressed_tensors_while_loading,
     quantize_moe_experts_if_requested,
     _dequantize_bitsandbytes_for_full_finetuning,
     planner_class_mismatch_reason,
@@ -2318,7 +2333,7 @@ def _flash_generate_turn(model):
             return None
     if os.environ.get(_FLASH_GENERATE_ENV_VAR, "0") == "1":
         return None
-    with _decode_graphs.generate_scope():
+    with _decode_graphs.generate_scope(model):
         return _FlashGenerateTurn(config) if _decode_graphs.enabled() else None
 
 
@@ -2381,7 +2396,7 @@ def _sdpa_prefill_mask_does_not_fit(model, args, kwargs, input_ids):
 def _sdpa_generate_for_graphs(model, args, kwargs, input_ids):
     if os.environ.get(_FLASH_GENERATE_ENV_VAR, "0") == "1":
         return None
-    if os.environ.get("UNSLOTH_DISABLE_STATIC_GENERATION", "0") != "0":
+    if load_env(model, "UNSLOTH_DISABLE_STATIC_GENERATION") != "0":
         return None
     generation_config = kwargs.get("generation_config") or getattr(model, "generation_config", None)
     if any(
@@ -2393,7 +2408,7 @@ def _sdpa_generate_for_graphs(model, args, kwargs, input_ids):
         kwargs.get("cache") is not None
         or kwargs.get("past_key_values") is not None
         or kwargs.get("cache_implementation") is not None
-        or kwargs.get("synced_gpus")
+        or _uses_synced_gpus(model, kwargs)
         or _wants_attentions(model, kwargs)
         or getattr(model, "_unsloth_bfloat16_mixed_precision", False)
     ):
@@ -2420,7 +2435,7 @@ def _sdpa_generate_for_graphs(model, args, kwargs, input_ids):
     ]
     if not configs:
         return None
-    with _decode_graphs.generate_scope():
+    with _decode_graphs.generate_scope(model):
         if not _generic_decode_graphs.would_replay(model, args, kwargs, input_ids):
             return None
     if (
@@ -2440,7 +2455,7 @@ def _compiles_decode(model):
         return False
     if os.environ.get("UNSLOTH_COMPILE_DECODE", "0") != "1":
         return False
-    if os.environ.get("UNSLOTH_COMPILE_DISABLE", "0") in ("1", "partial"):
+    if load_disables_compile(model):
         return False
     # Mirror transformers' own auto-compile exceptions.
     quantizer = getattr(model, "hf_quantizer", None)
@@ -2616,6 +2631,23 @@ def _dynamic_cache_choice(kwargs):
     if requested is None or requested in _STATIC_CACHE_IMPLEMENTATIONS:
         return "dynamic"
     return requested
+
+
+def _uses_synced_gpus(model, kwargs):
+    """transformers' generate() turns synced_gpus on by itself for FSDP and ZeRO-3 with several processes."""
+    synced = kwargs.get("synced_gpus")
+    if synced is not None:
+        return bool(synced)
+    if model.__dict__.get("_unsloth_fsdp2_generate", False):
+        return True
+    dist = torch.distributed
+    if not dist.is_available() or not dist.is_initialized() or dist.get_world_size() <= 1:
+        return False
+    from transformers.generation import utils
+
+    zero3 = getattr(utils, "is_deepspeed_zero3_enabled", None)
+    managed = getattr(utils, "is_fsdp_managed_module", None)
+    return bool((zero3 and zero3()) or (managed and managed(model)))
 
 
 @functools.lru_cache(maxsize = None)
@@ -2853,8 +2885,42 @@ def _clear_generation_caches(model):
                 pass
 
 
+def _fsdp2_generate_scope(model):
+    """FSDP2: gather every unit and decode eagerly, since a captured graph would replay storage the reshard frees."""
+    _fsdp2 = sys.modules.get(__package__ + ".fsdp2")
+    dist = torch.distributed
+    if (
+        _fsdp2 is None
+        or not dist.is_available()
+        or not dist.is_initialized()
+        or model.__dict__.get("_unsloth_fsdp2_generate", False)
+    ):
+        return None
+
+    @contextlib.contextmanager
+    def _scope():
+        with _fsdp2.fsdp2_full_params_for_generate(model) as gathered:
+            if not gathered:
+                yield False
+                return
+            model.__dict__["_unsloth_fsdp2_generate"] = True
+            try:
+                with _decode_graphs.eager_scope():
+                    yield True
+            finally:
+                model.__dict__.pop("_unsloth_fsdp2_generate", None)
+
+    return _scope()
+
+
 def unsloth_base_fast_generate(self, *args, **kwargs):
     # Guarded: tests exec this function alone.
+    _fsdp2_scope = globals().get("_fsdp2_generate_scope")
+    _fsdp2_scope = _fsdp2_scope and _fsdp2_scope(self)
+    if _fsdp2_scope is not None:
+        with _fsdp2_scope as _fsdp2_gathered:
+            if _fsdp2_gathered:
+                return unsloth_base_fast_generate(self, *args, **kwargs)
     _turn = globals().get("_flash_generate_turn")
     _turn = _turn and _turn(self)
     if _turn:
@@ -2944,9 +3010,10 @@ def unsloth_base_fast_generate(self, *args, **kwargs):
         model_eos_token_id = model_eos_token_id[0]
 
     # Encoder-decoders keep their own pad (T5: pad 0, EOS 1), used to infer the encoder mask.
-    default_pad_token_id = model_eos_token_id
+    default_pad_token_id = _own_pad_token_id(self, model_eos_token_id)
     config_pad_token_id = getattr(self.config, "pad_token_id", None)
-    is_dia = getattr(self.config, "model_type", None) == "dia"
+    model_type = getattr(self.config, "model_type", None)
+    is_dia = model_type == "dia"
     if is_dia:
         # Dia's audio pad fills its delay pattern; EOS there breaks the DAC decode (#2560).
         decoder_pad_token_id = getattr(
@@ -2954,10 +3021,16 @@ def unsloth_base_fast_generate(self, *args, **kwargs):
         )
         if decoder_pad_token_id is not None:
             config_pad_token_id = decoder_pad_token_id
+    override_pad = False
     if (is_dia or _is_text_seq2seq_config(self.config)) and config_pad_token_id is not None:
         default_pad_token_id = config_pad_token_id
+        # TRL supplies the tokenizer's pad, not necessarily Dia's audio pad or T5's encoder pad.
+        override_pad = model_type in ("dia", "t5") and _decode_graphs.rl_generating()
     _set_generate_param(
-        kwargs, "pad_token_id", kwargs.get("pad_token_id", default_pad_token_id), overwrite = False
+        kwargs,
+        "pad_token_id",
+        kwargs.get("pad_token_id", default_pad_token_id),
+        overwrite = override_pad,
     )
 
     try:
@@ -3043,7 +3116,7 @@ def unsloth_base_fast_generate(self, *args, **kwargs):
 
     cache_implementation = getattr(self.config, "cache_implementation", None)
     if getattr(self, "_supports_static_cache", getattr(self, "_can_compile_fullgraph", True)):
-        if os.environ.get("UNSLOTH_DISABLE_STATIC_GENERATION", "0") == "0":
+        if load_env(self, "UNSLOTH_DISABLE_STATIC_GENERATION") == "0":
             cache_implementation = "static"
         elif Version(transformers_version) < Version("4.56.0.dev0"):
             cache_implementation = None
@@ -3079,7 +3152,16 @@ def unsloth_base_fast_generate(self, *args, **kwargs):
     if not force_dynamic_cache and cache_implementation is not None:
         force_dynamic_cache = _static_cache_does_not_fit(self, input_ids, kwargs)
     # With synced_gpus a finished rank keeps running forwards, past the end of its static cache.
-    if not force_dynamic_cache and cache_implementation is not None and kwargs.get("synced_gpus"):
+    _synced_gpus_check = globals().get("_uses_synced_gpus")
+    if (
+        not force_dynamic_cache
+        and cache_implementation is not None
+        and (
+            _synced_gpus_check(self, kwargs)
+            if _synced_gpus_check is not None
+            else kwargs.get("synced_gpus")
+        )
+    ):
         force_dynamic_cache = True
     if force_dynamic_cache:
         cache_implementation = None
@@ -3145,7 +3227,7 @@ def unsloth_base_fast_generate(self, *args, **kwargs):
             return out
 
     try:
-        with _decode_graphs.generate_scope():
+        with _decode_graphs.generate_scope(self):
             if cache_implementation == "static" and not force_dynamic_cache and not compile_decode:
                 plan = _generic_decode_graphs.plan(self, args, kwargs, input_ids)
             else:
@@ -3237,6 +3319,12 @@ def _generate_restoring_training_mode(generate):
 
 def unsloth_nested_fast_generate(self, *args, **kwargs):
     """Per-step sub-model generate() (CSM depth decoder); relies on the parent's inference mode and autocast."""
+    _fsdp2_scope = globals().get("_fsdp2_generate_scope")
+    _fsdp2_scope = _fsdp2_scope and _fsdp2_scope(self)
+    if _fsdp2_scope is not None:
+        with _fsdp2_scope as _fsdp2_gathered:
+            if _fsdp2_gathered:
+                return unsloth_nested_fast_generate(self, *args, **kwargs)
     if (
         not torch.is_inference_mode_enabled()
         or get_cache_kwarg(kwargs) is not None
@@ -3252,7 +3340,7 @@ def unsloth_nested_fast_generate(self, *args, **kwargs):
     static = dict(kwargs, cache_implementation = "static")
     # A static cache would otherwise auto-compile the forward (transformers' compile_config).
     static.setdefault("compile_config", _compile_config)
-    with _decode_graphs.generate_scope():
+    with _decode_graphs.generate_scope(self):
         if _generic_decode_graphs.plan(self, args, static, input_ids) != "graph":
             # Without graphs, use the stock call: an eager static cache is slower.
             with _decode_graphs.plan_scope("eager"):
@@ -3287,6 +3375,7 @@ from .loader_utils import (
     _load_pretrained_tokenizer_fast,
     _mark_loaded_revision,
     _offline_aware_load,
+    repos_loaded_instead,
 )
 
 
@@ -5038,6 +5127,7 @@ def _give_loading_attributes(config_class):
 
 class FastBaseModel:
     @staticmethod
+    @loads_without_network(also = repos_loaded_instead)
     @_offline_aware_load
     def from_pretrained(
         model_name = "unsloth/Llama-3.2-1B-Instruct",
@@ -6250,6 +6340,7 @@ class FastBaseModel:
                     _cfg_val = kwargs.pop(_cfg_key, None)
                     if _cfg_val is not None:
                         set_task_config_attr(model_config, _cfg_key, _cfg_val)
+                move_router_options_onto_config(model_config, kwargs)
                 _cfg_val = kwargs.pop("max_position_embeddings", None)
                 if _cfg_val is not None:
                     setattr(model_config, "max_position_embeddings", _cfg_val)
@@ -6278,6 +6369,13 @@ class FastBaseModel:
                             ),
                             keep_fp8_experts_below_sm89(_keep_fp8_experts),
                         ):
+                            if _block_swap_state is not None and _offload_layers:
+                                unpack_compressed_tensors_while_loading(_block_swap_state)
+                            if _block_swap_state is not None and custom_datatype is not None:
+                                # A layer that goes to disk while loading is cast first: later it has no values.
+                                _block_swap_state.before_spill = functools.partial(
+                                    _run_custom_datatype, custom_datatype
+                                )
                             try:
                                 model = auto_model.from_pretrained(
                                     model_name,
@@ -6289,6 +6387,11 @@ class FastBaseModel:
                                 )
                             except RuntimeError as error:
                                 explained = explain_weight_conversion_error(error)
+                                if explained is None:
+                                    raise
+                                raise explained from error
+                            except TypeError as error:
+                                explained = explain_router_option_error(error, model_config)
                                 if explained is None:
                                     raise
                                 raise explained from error
@@ -6622,9 +6725,8 @@ class FastBaseModel:
                 ) and hasattr(module, "weight"):
                     module._pre_set_compute_dtype = torch.float32
         if custom_datatype is not None:
+            _run_custom_datatype(custom_datatype, model)
             with torch.no_grad():
-                for jj, (name, module) in enumerate(model.named_modules()):
-                    exec(custom_datatype)
                 cast_mixed_linear_inputs(model, torch_dtype)
         collect_garbage(after = clean_gpu_cache)
 
@@ -7051,9 +7153,11 @@ class FastBaseModel:
                 model._old_generate = model.generate
                 unsloth_base_fast_generate.__doc__ = model._old_generate.__doc__
                 model.generate = types.MethodType(
-                    _generate_restoring_training_mode(
-                        with_generation_blas(
-                            generate_with_decode_promote(unsloth_base_fast_generate)
+                    keep_processor_padding_side(
+                        _generate_restoring_training_mode(
+                            with_generation_blas(
+                                generate_with_decode_promote(unsloth_base_fast_generate)
+                            )
                         )
                     ),
                     model,
@@ -7119,6 +7223,7 @@ class FastBaseModel:
             _placement = gguf_offload_placement_message(_block_swap_state)
             if _placement is not None:
                 print(_placement)
+        check_layers_on_disk(_block_swap_state)
         # Last, so the host copies carry the fp32 recasts the passes above make.
         finish_block_swap_load(
             model,
@@ -7454,7 +7559,14 @@ class FastBaseModel:
         # Only a regex generated here may be widened to expert submodules below.
         _target_modules_auto_regex = False
         _target_modules_from_explicit_list = False
-        if target_modules is None or target_modules == "all-linear":
+        # Whisper and Speech2Text fc1 / fc2 have no MLP parent, so get_peft_regex misses them.
+        _peft_expands = (
+            target_modules == "all-linear"
+            and getattr(model.config, "model_type", None) in ("whisper", "speech_to_text")
+            and _is_speech_forward(model)
+            and model.get_output_embeddings() is not None
+        )
+        if target_modules is None or (target_modules == "all-linear" and not _peft_expands):
             target_modules = get_peft_regex(
                 model,
                 finetune_vision_layers = finetune_vision_layers,
@@ -8049,9 +8161,9 @@ class FastBaseModel:
             if hasattr(m, "training"):
                 m.training = False
             if hasattr(m, "_saved_temp_tokenizer"):
-                _set_padding_side(
-                    m._saved_temp_tokenizer, _generation_padding_side(getattr(m, "config", None))
-                )
+                side = _generation_padding_side(getattr(m, "config", None))
+                _set_padding_side(m._saved_temp_tokenizer, side)
+                set_processor_padding_side(m._saved_temp_tokenizer, side)
             m._flag_for_generation = True
 
         m = model
@@ -8108,6 +8220,7 @@ class FastBaseModel:
                 m.training = True
             if hasattr(m, "_saved_temp_tokenizer"):
                 _set_padding_side(m._saved_temp_tokenizer, "right")
+                set_processor_padding_side(m._saved_temp_tokenizer, None)
             if hasattr(m, "_flag_for_generation"):
                 try:
                     # A PEFT wrapper delegates the read but owns nothing to delete.

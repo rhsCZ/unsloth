@@ -3,6 +3,7 @@
 
 """DDP defaults for Unsloth trainers; under reentrant checkpointing find_unused_parameters=True crashes."""
 
+import functools
 import os
 
 import torch
@@ -419,6 +420,19 @@ def _token_selector_params(model):
     return [name for name, _ in named], [p for _, p in named]
 
 
+def _only_towers_train(model):
+    """Then a batch without a picture or sound reaches no weight of DDP: even its unused-parameter search hangs."""
+    towers, _ = _tower_params(model)
+    if not towers:
+        return False
+    skipped = {*towers, *_token_selector_params(model)[0]}
+    skipped.update(getattr(model, "_ddp_params_and_buffers_to_ignore", None) or ())
+    return all(n in skipped for n, p in model.named_parameters() if p.requires_grad)
+
+
+_DDP_PLACEHOLDER = "_unsloth_ddp_placeholder"
+
+
 def _exclude_towers_from_ddp(model):
     """Reentrant checkpointing rules out unused-parameter search, so skipped towers and indexers stay out of DDP."""
     if os.environ.get("UNSLOTH_DDP_TOWER_SYNC", "1") == "0":
@@ -433,10 +447,16 @@ def _exclude_towers_from_ddp(model):
 
     ignored = list(getattr(model, "_ddp_params_and_buffers_to_ignore", None) or [])
     seen = set(ignored)
-    DistributedDataParallel._set_params_and_buffers_to_ignore_for_model(
-        model, ignored + [n for n in names if n not in seen]
-    )
+    added = [n for n in names if n not in seen]
+    DistributedDataParallel._set_params_and_buffers_to_ignore_for_model(model, ignored + added)
+    vars(model).setdefault("_unsloth_ddp_excluded_names", set()).update(added)
     model._unsloth_ddp_tower_params = params
+    seen.update(added)
+    if not any(p.requires_grad and n not in seen for n, p in model.named_parameters()):
+        # DDP refuses a model with nothing to reduce; this unused weight never starts a reduction.
+        model.register_parameter(
+            _DDP_PLACEHOLDER, torch.nn.Parameter(torch.zeros(1, device = params[0].device))
+        )
     if n_towers:
         _note(
             "tower",
@@ -444,6 +464,31 @@ def _exclude_towers_from_ddp(model):
             "(a text-only batch leaves them unused).",
         )
     return True
+
+
+def _restore_trainable_ddp_params(model):
+    vars(model).pop("_unsloth_ddp_tower_params", None)
+    ours = vars(model).get("_unsloth_ddp_excluded_names")
+    if not ours:
+        return
+    ignored = getattr(model, "_ddp_params_and_buffers_to_ignore", None) or ()
+    if not ours.issubset(ignored):
+        ours.clear()
+        return
+    active = {n: p for n, p in model.named_parameters() if p.requires_grad and n in ours}
+    if not active:
+        return
+    ours.difference_update(active)
+    drop, kept = set(active), []
+    for n in ignored:
+        if n in drop:
+            drop.remove(n)  # once: a second entry is the user's
+        else:
+            kept.append(n)
+    model._ddp_params_and_buffers_to_ignore = kept
+    for n in set(active).difference(kept):
+        if hasattr(active[n], "_ddp_ignored"):
+            del active[n]._ddp_ignored
 
 
 def _exclude_frozen_from_ddp(model):
@@ -462,6 +507,7 @@ def _exclude_frozen_from_ddp(model):
     from torch.nn.parallel import DistributedDataParallel
 
     DistributedDataParallel._set_params_and_buffers_to_ignore_for_model(model, ignored + added)
+    vars(model).setdefault("_unsloth_ddp_excluded_names", set()).update(added)
     return len(added)
 
 
@@ -657,7 +703,9 @@ def _broadcast_tower_params(params, group = None):
 
 
 def _install_tower_grad_sync(accelerator, ddp_model):
-    _broadcast_tower_params(ddp_model.module._unsloth_ddp_tower_params, ddp_model.process_group)
+    # Kept on the wrapper: a later Trainer replaces the model's list.
+    params = ddp_model._unsloth_ddp_tower_params = ddp_model.module._unsloth_ddp_tower_params
+    _broadcast_tower_params(params, ddp_model.process_group)
     wrapped = getattr(accelerator, "_unsloth_tower_ddp", None)
     if wrapped is None:
         wrapped = accelerator._unsloth_tower_ddp = []
@@ -671,7 +719,7 @@ def _install_tower_grad_sync(accelerator, ddp_model):
         for m in accelerator._unsloth_tower_ddp:
             # Inside no_sync (gradient accumulation) DDP defers its all-reduce; so do the towers.
             if getattr(m, "require_backward_grad_sync", False):
-                _all_reduce_tower_grads(m.module._unsloth_ddp_tower_params, m.process_group)
+                _all_reduce_tower_grads(m._unsloth_ddp_tower_params, m.process_group)
         return out
 
     _backward_tower_sync._unsloth_tower_sync = True
@@ -698,14 +746,20 @@ def _ddp_has_lazy_buckets():
     return None
 
 
-def _ddp_lazy_buckets_reason(full_finetune = True, grad_accum = 1):
+def _ddp_lazy_buckets_reason(
+    full_finetune = True,
+    grad_accum = 1,
+    grpo_peft = False,
+):
     """Why DDP must not get lazy_bucket_allocation = True, or None when it should."""
     mode = os.environ.get("UNSLOTH_DDP_LAZY_BUCKETS", "").strip().lower()
     if mode in ("0", "false", "off", "no"):
         return "off"
     if mode not in ("1", "true", "on", "yes"):
         if not full_finetune:
-            return "off"  # LoRA: the buckets hold only the adapters' gradients (MBs)
+            # GRPO scores through the unwrapped model and averages gradients itself.
+            # With expert LoRA the unused reducer buckets can span several GiB.
+            return None if grpo_peft and _ddp_has_lazy_buckets() is None else "off"
         try:
             grad_accum = int(grad_accum or 1)
         except (TypeError, ValueError):
@@ -726,6 +780,18 @@ def _grad_accum_steps(trainer, accelerator):
         if isinstance(value, int) and not isinstance(value, bool):
             return value
     return 1
+
+
+def _handler_sets_lazy_buckets(handler):
+    """A user's own handler class that names lazy_bucket_allocation keeps its value; UNSLOTH_DDP_LAZY_BUCKETS=1 wins."""
+    from accelerate.utils import DistributedDataParallelKwargs
+
+    if os.environ.get("UNSLOTH_DDP_LAZY_BUCKETS", "").strip().lower() in ("1", "true", "on", "yes"):
+        return False
+    return _LAZY_KWARG in handler.to_kwargs() or (
+        _LAZY_KWARG in type(handler).__dataclass_fields__
+        and _LAZY_KWARG not in DistributedDataParallelKwargs.__dataclass_fields__
+    )
 
 
 def _lazy_buckets_handler(handler):
@@ -762,6 +828,7 @@ def _prepare_ddp_handler(
     accelerator,
     model,
     grad_accum = 1,
+    grpo_peft = False,
 ):
     from accelerate.utils import DDPCommunicationHookType, DistributedDataParallelKwargs
 
@@ -770,7 +837,8 @@ def _prepare_ddp_handler(
         handler = DistributedDataParallelKwargs()
     if not isinstance(handler, DistributedDataParallelKwargs):
         return
-    if not handler.find_unused_parameters:
+    _restore_trainable_ddp_params(model)
+    if not handler.find_unused_parameters or _only_towers_train(model):
         _exclude_towers_from_ddp(model)
     _exclude_frozen_from_ddp(model)
     _no_dynamo_ddp_graph_split()
@@ -795,7 +863,9 @@ def _prepare_ddp_handler(
     elif hook and hook not in _COMM_HOOKS and hook not in ("0", "none", "off"):
         _note("hook_bad", f"Unsloth: UNSLOTH_DDP_COMM_HOOK={hook} ignored (use bf16 or fp16).")
     # torch >= 2.15: lazy buckets are freed after backward, not held beside the next micro-batch's gradients.
-    lazy = _ddp_lazy_buckets_reason(_is_full_finetune(model), grad_accum)
+    lazy = _ddp_lazy_buckets_reason(_is_full_finetune(model), grad_accum, grpo_peft)
+    if lazy is None and _handler_sets_lazy_buckets(handler):
+        lazy = "off"
     if lazy is None:
         handler = _lazy_buckets_handler(handler)
         changed = True
@@ -808,6 +878,62 @@ def _prepare_ddp_handler(
         _note("lazy_bad", f"Unsloth: DDP lazy_bucket_allocation = False ({lazy}).")
     if changed:
         accelerator.ddp_handler = handler
+
+
+def _undo_evaluation_prepare(trainer):
+    """evaluate() before the first train() leaves the bare model marked as prepared (compiled, with torch_compile).
+    accelerate then never puts it in DDP, and each rank trains on its own gradients."""
+    from torch.nn.parallel import DistributedDataParallel
+
+    accelerator, model = trainer.accelerator, trainer.model
+    wrapped = trainer.model_wrapped
+    if (
+        not _plain_ddp(accelerator)
+        or isinstance(getattr(wrapped, "_orig_mod", wrapped), DistributedDataParallel)
+        or (wrapped is model and not getattr(model, "_is_accelerate_prepared", False))
+        # Layouts that do not use DDP.
+        or getattr(trainer, "is_distributed_loading_by_transformers", False)
+        or getattr(trainer, "is_tp_enabled", False)
+        or len(set((getattr(model, "hf_device_map", None) or {}).values())) > 1
+        or any(
+            vars(m).get(mark)
+            for m in model.modules()
+            for mark in ("_unsloth_tp", "_unsloth_pp", "_unsloth_fsdp2_native")
+        )
+    ):
+        return
+    from .._accelerate_amp_scope import _STASH, strip_accelerate_amp_forward
+
+    # The prepare for training puts autocast on again.
+    if strip_accelerate_amp_forward(model):
+        del vars(model)[_STASH]
+    model._is_accelerate_prepared = False
+    models = accelerator._models
+    models[:] = [m for m in models if m is not model and m is not wrapped]
+    trainer.model_wrapped = model
+
+
+def patch_trainer_evaluation_before_train(Trainer):
+    """`_wrap_model` runs once at the start of train() with `model_wrapped`."""
+    original = getattr(Trainer, "_wrap_model", None)
+    if original is None or getattr(original, "_unsloth_evaluation_before_train", False):
+        return
+
+    @functools.wraps(original)
+    def _wrap_model(
+        self,
+        model,
+        training = True,
+        *args,
+        **kwargs,
+    ):
+        if training and model is getattr(self, "model_wrapped", None):
+            _undo_evaluation_prepare(self)
+            model = self.model_wrapped
+        return original(self, model, training, *args, **kwargs)
+
+    _wrap_model._unsloth_evaluation_before_train = True
+    Trainer._wrap_model = _wrap_model
 
 
 def install_unsloth_ddp_comm_defaults(trainer):
@@ -826,11 +952,22 @@ def install_unsloth_ddp_comm_defaults(trainer):
             if getattr(model, "_unsloth_fsdp2_native", False) is not True:
                 try:
                     _prepare_ddp_handler(
-                        accelerator, model, _grad_accum_steps(trainer, accelerator)
+                        accelerator,
+                        model,
+                        _grad_accum_steps(trainer, accelerator),
+                        grpo_peft = getattr(model, "peft_config", None) is not None
+                        and getattr(
+                            getattr(trainer, "training_step", None),
+                            "_unsloth_grpo_ddp_sync_wrapped",
+                            False,
+                        ),
                     )
                 except Exception as e:
                     _note("err_pre", f"Unsloth: DDP defaults skipped ({e}).")
-            out = prepare_model(*args, **kwargs)
+            try:
+                out = prepare_model(*args, **kwargs)
+            finally:
+                getattr(model, "_parameters", {}).pop(_DDP_PLACEHOLDER, None)
             ddp = getattr(out, "_orig_mod", out)
             try:
                 install_ddp_skip_anchor(getattr(ddp, "module", None))

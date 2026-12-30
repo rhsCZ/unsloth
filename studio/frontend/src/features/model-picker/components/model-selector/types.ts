@@ -18,6 +18,18 @@ export interface ModelOption {
   audioType?: string | null;
 }
 
+export interface MoreModels {
+  label: string;
+  models: (ModelOption & {
+    sizeBytes?: number | null;
+    estimatedResidentGb?: number | null;
+    smallestResidentGb?: number | null;
+    group?: string;
+  })[];
+  onSearch?: (query: string) => void;
+  searching?: boolean;
+}
+
 export interface LoraModelOption extends ModelOption {
   isStrataPle?: boolean;
   baseModel?: string;
@@ -36,6 +48,7 @@ export interface ExternalModelOption extends ModelOption {
   providerId: string;
   providerName: string;
   providerType: string;
+  order?: number;
 }
 
 export interface ModelSelectorChangeMeta {

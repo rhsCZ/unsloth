@@ -26,9 +26,11 @@ from core.inference.usage_cap import TokenLimitReached
 from core.scheduled_tasks.schedule import next_run_after, parse_schedule, resolve_timezone
 from core.training.account_jobs import job_accounts
 from loggers import get_logger
+from models.providers import custom_effort_levels
 from storage import scheduled_tasks_db as db
+from storage.api_usage_db import hour_cache_writes
 from utils.account_context import AccountContext, arun_as, current_account_id, run_as
-from utils.reasoning_levels import closest_effort
+from utils.reasoning_levels import closest_effort, offered_levels
 
 logger = get_logger(__name__)
 
@@ -671,6 +673,7 @@ def _producer_request(
         "state": {
             "generation_cancel_event": cancel_event,
             "api_monitor_via_api_key": False,
+            "reply_is_saved": True,
             # Created by a signed-in user, so never classified as keyless loopback traffic.
             KEYLESS_ADMISSION_STATE_KEY: False,
         },
@@ -821,6 +824,9 @@ def _reasoning_fields(
         return {}
     relative = {"off": "none", "lowest": "low", "highest": "high"}
     if connection:
+        own = offered_levels((flags or {}).get("reasoning_effort_levels"))
+        if own and effort in ("lowest", "highest"):
+            return {"reasoning_effort": own[0] if effort == "lowest" else own[-1]}
         return {"reasoning_effort": relative.get(effort, effort)}
     if effort not in relative:
         if flags is None:
@@ -868,7 +874,7 @@ def _reasoning_fields(
 
 def _model_fields(model: Optional[str], may_load: bool) -> tuple[dict, Optional[dict], bool]:
     """The request fields that pick the task's model, and whether it must be loaded; raises RunFailed."""
-    from routes.inference import _connection_model_ref
+    from routes.inference import _connection_model_ref, _idle_unload_will_restore
     from storage import providers_db
     from utils.openai_auto_switch_settings import get_openai_auto_switch_enabled
 
@@ -898,7 +904,7 @@ def _model_fields(model: Optional[str], may_load: bool) -> tuple[dict, Optional[
             config,
             False,
         )
-    if _model_is_loaded(model):
+    if _model_is_loaded(model) or _idle_unload_will_restore(model):
         return {"model": model}, None, False
     # Loading replaces Chat's model, so only with the user's yes; otherwise RunFailed asks for it.
     if may_load or get_openai_auto_switch_enabled():
@@ -1387,8 +1393,10 @@ def _tool_result(
     if name == "web_search":
         text, images = search_images.split_images_envelope(result)
         return {"text": text, "webImages": images} if images else result
-    if name.startswith(mcp_images.MCP_TOOL_PREFIX):
-        result, ui = _split_mcp_ui(result)
+    if mcp_images.is_image_tool(name):
+        ui = None
+        if name.startswith(mcp_images.MCP_TOOL_PREFIX):
+            result, ui = _split_mcp_ui(result)
         text, images = mcp_images.split_images(result)
         shaped: dict = {"text": text, "images": images} if images else {"text": result}
         if ui is not None:
@@ -1640,7 +1648,15 @@ async def generate_answer(
                     **model_fields,
                     **(_chat_sampling(chat_settings) if provider is None else {}),
                     **(
-                        _reasoning_fields(task.get("reasoningEffort"), True)
+                        _reasoning_fields(
+                            task.get("reasoningEffort"),
+                            True,
+                            {
+                                "reasoning_effort_levels": custom_effort_levels(
+                                    provider.get("reasoning_config")
+                                )
+                            },
+                        )
                         if provider is not None
                         else {}
                     ),
@@ -1961,7 +1977,10 @@ def _answer_parts(
             details = {}
         cached = details.get("cached_tokens")
         written = usage.get("cache_creation_input_tokens")
+        prior = usage.get("prior_tool_prompts") or {}
         counts = {
+            "priorToolInput": prior.get("input"),
+            "priorToolCache": prior.get("cached"),
             "promptTokens": usage.get("prompt_tokens"),
             "completionTokens": usage.get("completion_tokens"),
             "totalTokens": usage.get("total_tokens"),
@@ -1970,10 +1989,14 @@ def _answer_parts(
             "cacheWriteTokens": written
             if written is not None
             else details.get("cache_write_tokens"),
+            "cacheWriteHourTokens": hour_cache_writes(usage) or None,
+            "largestPromptTokens": usage.get("largest_prompt_tokens"),
         }
         reported = {k: v for k, v in counts.items() if type(v) is int and v >= 0}
         if not reported.keys().isdisjoint(("promptTokens", "completionTokens", "totalTokens")):
             metadata["contextUsage"] = {"modelId": model, **reported}
+            if usage.get("speed") == "fast":
+                metadata["contextUsage"]["speed"] = "fast"
     parts.extend(answer.steps)
     if answer.content.strip() or not answer.steps:
         parts.append({"type": "text", "text": answer.content})

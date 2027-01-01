@@ -20368,6 +20368,9 @@ def _nemochonk_card24_fit_target_argv(
 
 # RTX 5080, context full: 512 left 147 MiB free, 768 alone 163, 768 with the drafter ubatch and the grow floor 305.
 _NEMOCHONK_CARD16_FIT_TARGET_MIB = 768
+# On by default on RTX 30 and RTX 40. The kernel leaves 16 MiB less of the card free: RTX A4000 294 -> 278 MiB.
+_CUDA_GDN_MMA_24_ENV = "GGML_CUDA_GDN_MMA_24"
+_NEMOCHONK_CARD16_GDN_MMA_24_MIB = 64
 
 
 def _nemochonk_launch_pays(cmd: Sequence[str], env: Mapping[str, str]) -> bool:
@@ -20424,7 +20427,9 @@ def _nemochonk_card16_fit_target_argv(
     env: Mapping[str, str],
     arch: Optional[str],
     free_mib: Optional[Sequence[int]],
+    sm: Callable[[], Optional[int]] = lambda: None,
 ) -> Optional[list[str]]:
+    """`sm` is given for the argv only: the rows that ask for this reserve compare it with the 768 they were timed with."""
     flags = frozenset({"--fit-target", "-fitt"})
     try:
         have = int(_last_flag_value(cmd, flags) or 0)
@@ -20443,10 +20448,15 @@ def _nemochonk_card16_fit_target_argv(
         or not fit_is_effectively_on(cmd, env)
     ):
         return None
+    want = _NEMOCHONK_CARD16_FIT_TARGET_MIB
+    if (
+        sm() in (86, 89)
+        and env.get(_CUDA_GDN_MMA_24_ENV) != "0"
+        and _lib_reads_env(_llama_lib_dir(cmd[0]), _GGML_CUDA_LIB_GLOBS, _CUDA_GDN_MMA_24_ENV)
+    ):
+        want += _NEMOCHONK_CARD16_GDN_MMA_24_MIB
     out = list(cmd)
-    out[max(i for i in range(len(out) - 1) if out[i] in flags) + 1] = str(
-        _NEMOCHONK_CARD16_FIT_TARGET_MIB
-    )
+    out[max(i for i in range(len(out) - 1) if out[i] in flags) + 1] = str(want)
     return [*out, "--spec-draft-n-ubatch", _NEMOCHONK_CARD24_DRAFT_UBATCH]
 
 
@@ -56199,7 +56209,9 @@ class LlamaCppBackend:
                 or _nemochonk_card24_fit_target_argv(
                     cmd, env, arch, free_mib, self._nemochonk_held_total_mib()
                 )
-                or _nemochonk_card16_fit_target_argv(cmd, env, arch, free_mib)
+                or _nemochonk_card16_fit_target_argv(
+                    cmd, env, arch, free_mib, lambda: self._single_cuda_gpu_sm(cards[0])
+                )
                 or (
                     _nemochonk_card12_fit_target_argv(
                         cmd, env, mapped = getattr(self, "_spill_cache_16gb", False)
@@ -93943,6 +93955,7 @@ _binary_scan.register(
             _GGML_CUDA_KEEPALIVE_PROMPT_PAUSE_ENV,
             "GGML_CUDA_KEEPALIVE_FILL",
             "GGML_CUDA_KV_RESIDENT",
+            _CUDA_GDN_MMA_24_ENV,
         )
     ),
 )

@@ -148,6 +148,49 @@ def test_nemochonk_on_16gb_keeps_more_free(monkeypatch):
     assert raised(**base) is None
 
 
+def test_nemochonk_on_16gb_makes_room_for_the_faster_prompt_kernel(tmp_path, monkeypatch):
+    monkeypatch.setattr(L, "_x86_64_linux", lambda: True)
+    monkeypatch.setattr(L, "_is_wsl", lambda: False)
+    monkeypatch.delenv("LLAMA_ARG_FIT_TARGET", raising = False)
+    name = "GGML_CUDA_GDN_MMA_24"
+
+    def build(reads):
+        where = tmp_path / (reads or "before")
+        where.mkdir()
+        (where / "libggml-cuda.so").write_bytes(b"\0" + reads.encode() + b"\0")
+        (where / "llama-server").touch()
+        return str(where / "llama-server")
+
+    new, old = build(name), build("")
+    ctx = ["-c", "286720", "-m", "NemoChonk-UD-IQ2_XXS.gguf"]
+    ctx += ["--model-draft", "mtp-NemoChonk-Q8_0.gguf"]
+    b = object.__new__(L.LlamaCppBackend)
+    b._architecture = "nemochonk"
+    b._detected_gpu_free_mib, b._detected_gpu_total_mib = (15700,), (16376,)
+    b._mtp_draft_gpu_backend = lambda binary: "cuda"
+
+    def target(
+        sm = 89,
+        server = new,
+        have = "512",
+        user = (),
+        **env,
+    ):
+        b._single_cuda_gpu_sm = lambda gpu: sm
+        cmd, env = [server, *_cmd(have)[1:], *ctx], {**LEND, **env}
+        out = b._cache_fit_target_spawn_argv(cmd, env, (0,), user)
+        assert b._cache_fit_target_spawn_argv(out, env, (0,), user) == out
+        at = out.index("--fit-target") + 1
+        assert out[:at] + out[at + 1 :] == [*cmd[:at], *cmd[at + 1 :], *out[len(cmd) :]]
+        return out[at]
+
+    assert target() == target(sm = 86) == target(**{name: "1"}) == "832"
+    assert target(server = old) == target(sm = 120) == target(sm = None) == "768"
+    assert target(**{name: "0"}) == "768"
+    assert target(have = "1536") == "1536"
+    assert target(user = ("--fit-target", "512")) == "512"
+
+
 def test_one_nemochonk_chat_on_16gb_keeps_its_context_where_the_card_lends(monkeypatch):
     monkeypatch.setattr(L, "_x86_64_linux", lambda: True)
     monkeypatch.setattr(L, "_is_wsl", lambda: False)
